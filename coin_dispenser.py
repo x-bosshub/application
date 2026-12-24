@@ -1,746 +1,1707 @@
 # -*- coding: utf-8 -*-
 # coin_dispenser.py
+# Hardware controller for WashLover Coin Exchange Machine (Raspberry Pi 5)
+# Fixes:
+# 1. Trailing-edge optical coin sensor counting with min pulse-width (EMI rejection)
+#    and inter-coin cooldown filtering + auto-detected sensor resting polarity.
+# 2. Per-coin idle watchdog timeout (supports 500/1000 THB large dispense counts)
+#    with anti-jam reverse flicker suppression.
+# 3. Real-time per-coin non-blocking stock deduction: every single coin that physically
+#    exits immediately deducts from coin_stock in RAM and flushes asynchronously to
+#    config_coin.json + MQTT retained status—even when a transaction fails mid-dispense
+#    (e.g., setting=80, physical=2, target=10 -> 2 coins exit -> stock becomes 78,
+#    dispensed=2, shortage error=8).
+# 4. Automatic biller inhibit (biller_power OFF while dispensing or when coin_stock is
+#    below minimum threshold) + safe dispense queue so inserted bills are never ignored/lost.
+# 5. Cross-process fcntl file locking + atomic tempfile replacement + delta stock
+#    accounting so Web Panel (api.py) and Kivy UI (app.py) never overwrite live stock.
+# 6. Single consolidated transaction record per exchange (eliminates 2x QR double-logging
+#    and duplicate retry log rows in Sales Monitor).
 
-import os
+import fcntl
 import json
-import time
-import threading
+import os
 import queue
 import socket
-from datetime import datetime
-from gpiozero import DigitalInputDevice, DigitalOutputDevice, Button
-from tm1637_display import TM1637
 import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime
-import pytz
+
 import paho.mqtt.client as mqtt
+import pytz
+from gpiozero import Button, DigitalOutputDevice
+
+from tm1637_display import TM1637
 
 # --- Global Configurations ---
-APP_VERSION = "5.6.0" 
+APP_VERSION = "5.7.1"
 bangkok_tz = pytz.timezone('Asia/Bangkok')
-APP_BASE_PATH = '/home/pi5/application'
+APP_BASE_PATH = os.environ.get('COIN_APP_BASE_PATH', '/home/pi5/application')
 
-# --- MQTT Configuration ---
+
 def get_raspberry_serial_number():
     try:
         with open('/sys/firmware/devicetree/base/serial-number', 'r') as f:
-            serial_number = f.read().strip().replace('\u0000','')
-            return serial_number
+            serial_number = f.read().strip().replace('\u0000', '')
+            if serial_number:
+                return serial_number
     except Exception:
-        try:
-            with open('/proc/cpuinfo', 'r') as f:
-                for line in f:
-                    if line.startswith('Serial'):
-                        return line.split(':')[1].strip()
-        except Exception:
-            return "unknown_pi"
+        pass
+    try:
+        with open('/proc/cpuinfo', 'r') as f:
+            for line in f:
+                if line.startswith('Serial'):
+                    serial = line.split(':')[1].strip()
+                    if serial:
+                        return serial
+    except Exception:
+        pass
+    return "unknown_pi"
+
 
 DEVICE_ID = get_raspberry_serial_number()
 MQTT_BROKER = '141.98.19.212'
 MQTT_PORT = 1883
 MQTT_CLIENT_ID = f"coin_dispenser_hw_{DEVICE_ID}"
+MQTT_TOPIC_STATUS = f"coin_machine/{DEVICE_ID}/status"
 MQTT_TOPIC_EXCHANGE_SUCCESS = f"coin_machine/{DEVICE_ID}/exchange/success"
 MQTT_TOPIC_EXCHANGE_ERROR = f"coin_machine/{DEVICE_ID}/exchange/error"
-# New MQTT Topics
 MQTT_TOPIC_COMMAND = f"coin_machine/{DEVICE_ID}/command"
 MQTT_TOPIC_RESPONSE = f"coin_machine/{DEVICE_ID}/response"
 
+
 def get_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(0.2)
     try:
-        s.connect(("8.8.8.8", 80))
+        s.connect(("10.254.254.254", 1))
         ip_address = s.getsockname()[0]
     except Exception:
-        ip_address = "N/A"
+        ip_address = "127.0.0.1"
     finally:
         s.close()
     return ip_address
 
+
 def get_temp():
     try:
         with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
-            temp = int(f.read()) / 1000.0
-    except FileNotFoundError:
-        temp = "N/A"
-    return temp
+            return round(int(f.read()) / 1000.0, 1)
+    except Exception:
+        return "N/A"
 
-sending_status = {"coin_stock":0,"status":"ready","coins_to_dispense_target":0,"coins_dispensed_count":0,"bill_pulse_count":0,"comment":"พร้อมใช้งาน","message":None}
+
+def now_bangkok_str():
+    return datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S')
+
+
+@contextmanager
+def cross_process_file_lock(lock_path):
+    """
+    Acquire an exclusive OS-level flock across processes (e.g. root api.py and pi5 app.py).
+    Ensures 0o666 permissions on the lockfile so neither user hits PermissionError.
+    """
+    lock_dir = os.path.dirname(lock_path)
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
+
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        try:
+            os.fchmod(fd, 0o666)
+        except Exception:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_json(target_path, data):
+    """
+    Write JSON to a temporary file in the same directory, set 0o666 permissions
+    so both root (api.py) and pi5 (app.py) can read/write it, fsync, and atomically
+    replace target_path so readers never observe a 0-byte or half-written file.
+    """
+    target_dir = os.path.dirname(target_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=target_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o666)
+        except Exception:
+            pass
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+sending_status = {
+    "coin_stock": 0,
+    "status": "ready",
+    "coins_to_dispense_target": 0,
+    "coins_dispensed_count": 0,
+    "bill_pulse_count": 0,
+    "comment": "พร้อมใช้งาน",
+    "message": None,
+}
+
 
 class CoinDispenserManager:
-    def __init__(self):
+    def __init__(self, base_path=None):
+        self.base_path = base_path or APP_BASE_PATH
         self.RUN_STATUS = sending_status
-        
+
         # --- File Paths ---
-        self.CONFIG_SYSTEM_FILE = os.path.join(APP_BASE_PATH, 'config.json')
-        self.COIN_CONFIG_FILE = os.path.join(APP_BASE_PATH, 'config_coin.json')
-        self.TRANSACTION_LOG_FILE = os.path.join(APP_BASE_PATH, 'transactions.json')
-        
-        # --- โหลด System Config ก่อน เพื่อเตรียมค่า Pin และตัวแปรระบบ ---
+        self.CONFIG_SYSTEM_FILE = os.path.join(self.base_path, 'config.json')
+        self.COIN_CONFIG_FILE = os.path.join(self.base_path, 'config_coin.json')
+        self.TRANSACTION_LOG_FILE = os.path.join(self.base_path, 'transactions.json')
+        self.RUN_STATUS_FILE = os.path.join(self.base_path, 'run_status.json')
+        self._COIN_LOCK_FILE = os.path.join(self.base_path, '.coin_state.lock')
+        self._TXN_LOCK_FILE = os.path.join(self.base_path, '.transactions.lock')
+
+        # --- Thread Synchronization & Queues ---
+        self._state_lock = threading.RLock()
+        self._worker_queue = queue.Queue()
+        self._dispense_queue = queue.Queue()
+        self._shutdown_event = threading.Event()
+        self._progress_flush_queued = False
+
+        # Delta counters for cross-process safe stock accounting
+        self._unflushed_stock_delta = 0
+        self._unflushed_credit_delta = 0
+        self._unflushed_error_delta = 0
+        self._last_synced_coin_mtime = 0.0
+        self._last_known_stock_snapshot = 0
+
+        # --- Load System Config ---
         self.load_system_config()
 
+        # --- Runtime Dispensing States ---
         self.message = "พร้อมใช้งาน"
-        # Global States
+        self.current_source_type = "biller"
         self.coins_to_dispense_target = 0
         self.coins_dispensed_count = 0
         self.is_dispensing_active = False
         self.bill_pulse_count = 0
-        self.last_bill_pulse_time = 0
+        self.last_bill_pulse_time = 0.0
         self.current_transaction_bill_value = 0
         self.relay_start_time = 0.0
-        self.retry_attempt = 0 
-        self.MAX_RETRY_ATTEMPTS = 1
+        self.last_coin_activity_time = 0.0
+        self.retry_attempt = 0
 
-        # Hardware Objects (ใช้ค่าที่โหลดมาจาก sys_config)
-        self.relay = DigitalOutputDevice(self.GPIO_RELAY, active_high=True, initial_value=False)
-        self.relay_reload = DigitalOutputDevice(self.GPIO_RELAY_REVERT, active_high=True, initial_value=False)
-        self.biller_sensor = Button(self.BILER_SENSOR_PIN, pull_up=True, bounce_time=0.01)
-        self.coin_sensor = Button(self.COIN_SENSOR_PIN, pull_up=True, bounce_time=0.005)
-        
-        # คุมไฟ Biller ผ่าน MOSFET (Active High)
-        self.biller_power = DigitalOutputDevice(self.BILER_POWER_PIN, active_high=True, initial_value=False)
-        
+        # Optical Coin Sensor Filtering State
+        self._coin_pulse_start_mono = None
+        self._last_valid_coin_mono = 0.0
+        self._ignore_coin_sensor_until = 0.0
+
+        # Biller Sensor Pulse Filtering State
+        self._bill_pulse_start_mono = None
+        self._last_valid_bill_pulse_mono = 0.0
+
+        # --- Hardware Objects ---
+        self.relay = DigitalOutputDevice(
+            self.GPIO_RELAY,
+            active_high=self.RELAY_ACTIVE_HIGH,
+            initial_value=False,
+        )
+        self.relay_reload = DigitalOutputDevice(
+            self.GPIO_RELAY_REVERT,
+            active_high=self.RELAY_ACTIVE_HIGH,
+            initial_value=False,
+        )
+        self.biller_sensor = Button(self.BILER_SENSOR_PIN, pull_up=True, bounce_time=None)
+        self.coin_sensor = Button(self.COIN_SENSOR_PIN, pull_up=True, bounce_time=None)
+
+        self.biller_power = DigitalOutputDevice(
+            self.BILER_POWER_PIN,
+            active_high=self.BILLER_POWER_ACTIVE_HIGH,
+            initial_value=False,
+        )
+
         self.display = self._setup_tm1637()
         self.TM = self.display is not None
 
-        # Callbacks
-        self.biller_sensor.when_pressed = self._biler_sensor_callback
-        self.coin_sensor.when_pressed = self._coin_sensor_callback
+        # Detect resting state of sensors while motor & biller are OFF
+        self._coin_idle_is_pressed = bool(self.coin_sensor.is_pressed)
+        self._bill_idle_is_pressed = bool(self.biller_sensor.is_pressed)
 
-        # Threads
-        self.biller_process_thread = threading.Thread(target=self._process_biller_pulses, daemon=True)
-        self.relay_monitor_thread = threading.Thread(target=self._monitor_relay_timeout, daemon=True)
-        self.biller_process_thread.start()
-        self.relay_monitor_thread.start()
-        
-        # MQTT Client
-        self.mqtt_client = self._setup_mqtt()
+        if not self._coin_idle_is_pressed:
+            self.coin_sensor.when_pressed = self._on_coin_pulse_leading
+            self.coin_sensor.when_released = self._on_coin_pulse_trailing
+        else:
+            print("[Hardware] Coin sensor detected resting-LOW polarity; inverting leading/trailing edges.")
+            self.coin_sensor.when_released = self._on_coin_pulse_leading
+            self.coin_sensor.when_pressed = self._on_coin_pulse_trailing
 
-        # Initial Setup (โหลดเฉพาะ State ของเหรียญ)
+        if not self._bill_idle_is_pressed:
+            self.biller_sensor.when_pressed = self._on_biller_pulse_leading
+            self.biller_sensor.when_released = self._on_biller_pulse_trailing
+        else:
+            print("[Hardware] Biller sensor detected resting-LOW polarity; inverting leading/trailing edges.")
+            self.biller_sensor.when_released = self._on_biller_pulse_leading
+            self.biller_sensor.when_pressed = self._on_biller_pulse_trailing
+
+        # --- MQTT Client placeholder before initial config save ---
+        self.mqtt_client = None
+
+        # --- Initial State Load ---
+        self.COIN_CONFIG = {
+            "datetime": now_bangkok_str(),
+            "status": True,
+            "active": True,
+            "error": 0,
+            "coin_stock": 0,
+            "current_credit": 0.0,
+            "bill_pulse_count": 0,
+            "coins_dispensed_count": 0,
+        }
         self.load_coin_config()
         self.set_relay_state(False)
         self.show_number_on_display(0)
-        
-        # เปิดไฟเครื่องรับธนบัตรเมื่อพร้อมทำงาน
-        self.biller_power.on()
-        print("[Hardware] Biller Power (GPIO 13) is ON. System is Ready.")
 
+        # --- Background Threads ---
+        self.io_worker_thread = threading.Thread(
+            target=self._io_worker_loop,
+            name="CoinDispenserIOWorker",
+            daemon=True,
+        )
+        self.dispense_queue_thread = threading.Thread(
+            target=self._dispense_queue_loop,
+            name="CoinDispenserQueueWorker",
+            daemon=True,
+        )
+        self.biller_process_thread = threading.Thread(
+            target=self._process_biller_pulses,
+            name="BillerPulseProcessor",
+            daemon=True,
+        )
+        self.relay_monitor_thread = threading.Thread(
+            target=self._monitor_relay_timeout,
+            name="RelayWatchdogMonitor",
+            daemon=True,
+        )
+
+        self.io_worker_thread.start()
+        self.dispense_queue_thread.start()
+        self.biller_process_thread.start()
+        self.relay_monitor_thread.start()
+
+        # --- MQTT Client ---
+        self.mqtt_client = self._setup_mqtt()
+
+        # Set Biller Power according to initial stock
+        self._update_biller_power_state()
+        print(
+            f"[Hardware] System Ready. Stock={self.COIN_CONFIG.get('coin_stock', 0)}, "
+            f"BillerPower={'ON' if self.biller_power.is_active else 'OFF'}"
+        )
+
+    # =========================================================================
+    # 1. CONFIGURATION & ATOMIC STATE PERSISTENCE
+    # =========================================================================
     def load_system_config(self):
-        """โหลดค่าคงที่ของระบบและฮาร์ดแวร์จาก config.json"""
-        # ตั้งค่า Default กันเหนียว
+        """Load hardware pins and dispensing timing parameters from config.json."""
         self.BILER_SENSOR_PIN = 25
         self.COIN_SENSOR_PIN = 12
         self.GPIO_RELAY = 26
         self.GPIO_RELAY_REVERT = 21
-        self.BILER_POWER_PIN = 13 # พินใหม่สำหรับ MOSFET
+        self.BILER_POWER_PIN = 13
         self.TM_CLK = 2
         self.TM_DIO = 3
+
+        self.RELAY_ACTIVE_HIGH = True
+        self.BILLER_POWER_ACTIVE_HIGH = True
+        self.USE_DRV8871_HARD_BRAKE = True
+        self.BRAKE_DURATION_SEC = 0.05
+
         self.BILL_PULSE_MAPPING = {2: 20, 5: 50, 10: 100, 50: 500, 100: 1000}
-        self.BILL_PULSE_TIMEOUT = 0.5
-        self.RELAY_MAX_ACTIVE_TIME = 5
+        self.BILL_PULSE_TIMEOUT = 0.6
+        self.RELAY_MAX_ACTIVE_TIME = 5.0
         self.COIN_PER_BAHT_RATIO = 10
+        self.MAX_RETRY_ATTEMPTS = 1
+
+        # Signal Filtering Thresholds
+        self.COIN_MIN_PULSE_SEC = 0.008
+        self.COIN_MAX_PULSE_SEC = 1.200
+        self.COIN_COOLDOWN_SEC = 0.045
+        self.BILL_MIN_PULSE_SEC = 0.008
+        self.BILL_COOLDOWN_SEC = 0.025
+        self.MIN_STOCK_FOR_BILLER = 2
+
+        self.MQTT_BROKER_HOST = MQTT_BROKER
+        self.MQTT_BROKER_PORT = MQTT_PORT
 
         if os.path.exists(self.CONFIG_SYSTEM_FILE):
             try:
-                with open(self.CONFIG_SYSTEM_FILE, 'r') as f:
+                with open(self.CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
                     sys_config = json.load(f)
-                    
-                    hw = sys_config.get('hardware', {})
-                    self.BILER_SENSOR_PIN = hw.get('biller_sensor_pin', self.BILER_SENSOR_PIN)
-                    self.COIN_SENSOR_PIN = hw.get('coin_sensor_pin', self.COIN_SENSOR_PIN)
-                    self.GPIO_RELAY = hw.get('gpio_relay', self.GPIO_RELAY)
-                    self.GPIO_RELAY_REVERT = hw.get('gpio_relay_revert', self.GPIO_RELAY_REVERT)
-                    self.BILER_POWER_PIN = hw.get('biller_power_pin', self.BILER_POWER_PIN)
-                    self.TM_CLK = hw.get('tm_clk', self.TM_CLK)
-                    self.TM_DIO = hw.get('tm_dio', self.TM_DIO)
 
-                    # สำคัญ: แปลง Key ของ Mapping จาก JSON (String) กลับเป็น Integer เพื่อให้บิลเลอร์อ่านค่าได้ตรง
-                    raw_mapping = sys_config.get('BILL_PULSE_MAPPING', self.BILL_PULSE_MAPPING)
-                    self.BILL_PULSE_MAPPING = {int(k): int(v) for k, v in raw_mapping.items()}
-                    
-                    self.BILL_PULSE_TIMEOUT = sys_config.get('BILL_PULSE_TIMEOUT', self.BILL_PULSE_TIMEOUT)
-                    self.RELAY_MAX_ACTIVE_TIME = sys_config.get('RELAY_MAX_ACTIVE_TIME', self.RELAY_MAX_ACTIVE_TIME)
-                    self.COIN_PER_BAHT_RATIO = sys_config.get('coin_per_baht_ratio', self.COIN_PER_BAHT_RATIO)
-                    
+                hw = sys_config.get('hardware', {})
+                self.BILER_SENSOR_PIN = int(hw.get('biller_sensor_pin', self.BILER_SENSOR_PIN))
+                self.COIN_SENSOR_PIN = int(hw.get('coin_sensor_pin', self.COIN_SENSOR_PIN))
+                self.GPIO_RELAY = int(hw.get('gpio_relay', self.GPIO_RELAY))
+                self.GPIO_RELAY_REVERT = int(hw.get('gpio_relay_revert', self.GPIO_RELAY_REVERT))
+                self.BILER_POWER_PIN = int(hw.get('biller_power_pin', self.BILER_POWER_PIN))
+                self.TM_CLK = int(hw.get('tm_clk', self.TM_CLK))
+                self.TM_DIO = int(hw.get('tm_dio', self.TM_DIO))
+
+                self.RELAY_ACTIVE_HIGH = bool(hw.get('relay_active_high', self.RELAY_ACTIVE_HIGH))
+                self.BILLER_POWER_ACTIVE_HIGH = bool(
+                    hw.get('biller_power_active_high', self.BILLER_POWER_ACTIVE_HIGH)
+                )
+                self.USE_DRV8871_HARD_BRAKE = bool(
+                    hw.get('use_drv8871_hard_brake', self.USE_DRV8871_HARD_BRAKE)
+                )
+                self.BRAKE_DURATION_SEC = float(
+                    hw.get('brake_duration_sec', self.BRAKE_DURATION_SEC)
+                )
+
+                mqtt_cfg = sys_config.get('mqtt', {})
+                self.MQTT_BROKER_HOST = mqtt_cfg.get('broker', self.MQTT_BROKER_HOST)
+                self.MQTT_BROKER_PORT = int(mqtt_cfg.get('port', self.MQTT_BROKER_PORT))
+
+                raw_mapping = sys_config.get('BILL_PULSE_MAPPING', self.BILL_PULSE_MAPPING)
+                self.BILL_PULSE_MAPPING = {int(k): int(v) for k, v in raw_mapping.items()}
+
+                cfg_bill_timeout = float(sys_config.get('BILL_PULSE_TIMEOUT', self.BILL_PULSE_TIMEOUT))
+                self.BILL_PULSE_TIMEOUT = max(0.5, cfg_bill_timeout)
+
+                self.RELAY_MAX_ACTIVE_TIME = max(
+                    0.5, float(sys_config.get('RELAY_MAX_ACTIVE_TIME', self.RELAY_MAX_ACTIVE_TIME))
+                )
+                self.COIN_PER_BAHT_RATIO = max(
+                    1, int(sys_config.get('coin_per_baht_ratio', self.COIN_PER_BAHT_RATIO))
+                )
+                self.MAX_RETRY_ATTEMPTS = max(
+                    1, int(sys_config.get('max_retry_attempts', self.MAX_RETRY_ATTEMPTS))
+                )
+
+                self.COIN_MIN_PULSE_SEC = float(
+                    sys_config.get('coin_min_pulse_sec', self.COIN_MIN_PULSE_SEC)
+                )
+                self.COIN_COOLDOWN_SEC = float(
+                    sys_config.get('coin_cooldown_sec', self.COIN_COOLDOWN_SEC)
+                )
+                self.BILL_MIN_PULSE_SEC = float(
+                    sys_config.get('bill_min_pulse_sec', self.BILL_MIN_PULSE_SEC)
+                )
+                self.BILL_COOLDOWN_SEC = float(
+                    sys_config.get('bill_cooldown_sec', self.BILL_COOLDOWN_SEC)
+                )
+
+                min_bill_baht = min(self.BILL_PULSE_MAPPING.values()) if self.BILL_PULSE_MAPPING else 20
+                default_min_stock = max(1, min_bill_baht // self.COIN_PER_BAHT_RATIO)
+                self.MIN_STOCK_FOR_BILLER = int(
+                    sys_config.get('min_stock_for_biller', default_min_stock)
+                )
             except Exception as e:
                 print(f"[Config] Error loading config.json: {e}")
 
+    def _default_coin_config(self):
+        return {
+            "datetime": now_bangkok_str(),
+            "status": True,
+            "active": True,
+            "error": 0,
+            "coin_stock": 0,
+            "current_credit": 0.0,
+            "bill_pulse_count": 0,
+            "coins_dispensed_count": 0,
+        }
+
     def load_coin_config(self):
-        """โหลดสถานะของเหรียญจาก config_coin.json (อ่านและเขียนบ่อยมาก)"""
-        self.COIN_CONFIG = {
-            "datetime": str(datetime.now(bangkok_tz)).split('.')[0],
-            "status": True, "active": True, "error": 0,
-            "coin_stock": 0, "current_credit": 0.0,
-            "bill_pulse_count": 0, "coins_dispensed_count": 0
-        }
-        if os.path.exists(self.COIN_CONFIG_FILE):
+        """
+        Thread-safe and process-safe read of config_coin.json.
+        ALWAYS preserves any unflushed live coin deltas (`_unflushed_stock_delta`) in RAM
+        so calling `_send_status()` or `load_coin_config()` mid-dispense/mid-retry NEVER
+        wipes out coins that have already physically exited the hopper!
+        """
+        with self._state_lock:
+            if not os.path.exists(self.COIN_CONFIG_FILE):
+                self.COIN_CONFIG = self._default_coin_config()
+                self._last_known_stock_snapshot = 0
+                self.RUN_STATUS['coin_stock'] = 0
+                self.save_coin_config()
+                return self.COIN_CONFIG
+
             try:
-                with open(self.COIN_CONFIG_FILE, 'r') as f:
-                    loaded_config = json.load(f)
-                    self.COIN_CONFIG.update(loaded_config)
+                with cross_process_file_lock(self._COIN_LOCK_FILE):
+                    with open(self.COIN_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                        loaded = json.load(f)
+                if isinstance(loaded, dict) and 'coin_stock' in loaded:
+                    base = self._default_coin_config()
+                    base.update(loaded)
+                    disk_stock = int(base.get('coin_stock', 0))
+                    effective_stock = max(0, disk_stock + self._unflushed_stock_delta)
+                    base['coin_stock'] = effective_stock
+                    base['current_credit'] = float(base.get('current_credit', 0.0)) + self._unflushed_credit_delta
+                    base['error'] = int(base.get('error', 0)) + self._unflushed_error_delta
+
+                    self.COIN_CONFIG.update(base)
+                    self._last_known_stock_snapshot = effective_stock
+                    self.RUN_STATUS['coin_stock'] = effective_stock
+                    try:
+                        self._last_synced_coin_mtime = os.path.getmtime(self.COIN_CONFIG_FILE)
+                    except Exception:
+                        pass
             except Exception as e:
-                print(f"[Config] Error loading coin config: {e}. Using defaults.")
-        else:
-            self.save_coin_config()
-            
-        self.RUN_STATUS['coin_stock'] = self.COIN_CONFIG.get('coin_stock', 0)
+                print(f"[Config] Error loading config_coin.json: {e}")
 
-    def save_coin_config(self):
-        """บันทึกเฉพาะสถานะเหรียญและยอดสะสมลง config_coin.json"""
+            return self.COIN_CONFIG
+
+    def sync_coin_config_if_modified(self):
+        """Check if another process (e.g. api.py web panel) modified config_coin.json."""
         try:
-            self.COIN_CONFIG['datetime'] = str(datetime.now(bangkok_tz)).split('.')[0]
-            self.COIN_CONFIG['coin_stock'] = int(self.COIN_CONFIG.get('coin_stock', 0))
-            with open(self.COIN_CONFIG_FILE, 'w') as f:
-                json.dump(self.COIN_CONFIG, f, indent=4)
-        except Exception as e:
-            print(f"[Config] An error occurred while saving config: {e}")
+            if not os.path.exists(self.COIN_CONFIG_FILE):
+                return
+            mtime = os.path.getmtime(self.COIN_CONFIG_FILE)
+            if mtime != self._last_synced_coin_mtime:
+                self.load_coin_config()
+                self._update_biller_power_state()
+        except Exception:
+            pass
 
-    def _setup_tm1637(self):
-        try:
-            display = TM1637(clk_pin=self.TM_CLK, dio_pin=self.TM_DIO, brightness=7)
-            display.clear()
-            print("TM1637 display initialized and cleared.")
-            return display
-        except Exception as e:
-            print(f"Error initializing TM1637 display: {e}. TM1637 functionality will be disabled.")
-            return None
+    def save_coin_config(self, explicit_stock=None, sync_mqtt_status=True):
+        """
+        Atomically merge pending deltas into config_coin.json under an OS flock.
+        - Even on partial/failed payouts (e.g. setting=80, only 2 coins exit before timeout),
+          the exact 2 coins dispensed are deducted from disk stock (80 -> 78) and synced
+          to MQTT retained status + local UI files.
+        """
+        with self._state_lock:
+            direct_assigned_stock = None
+            ram_stock = int(self.COIN_CONFIG.get('coin_stock', 0))
+            if explicit_stock is not None:
+                direct_assigned_stock = max(0, int(explicit_stock))
+            elif ram_stock != self._last_known_stock_snapshot:
+                direct_assigned_stock = max(0, ram_stock)
 
-    def _handle_command(self, command_payload):
-        command = command_payload.get("command")
-        if command == "status":
-            return self._send_status()
-        elif command == "get_status":
-            return self._send_status()
-        elif command == "display":
-            return self.show_number_on_display(command_payload.get("value"))
-        elif command == "coin_stock":
-            self.RUN_STATUS['coin_stock'] = int(command_payload.get("value"))
-            self.COIN_CONFIG['coin_stock'] = int(command_payload.get("value"))
-            poweredby = command_payload.get("by")
-            self.save_coin_config()
-            return self._publish_mqtt_message(MQTT_TOPIC_RESPONSE,{"status": "success", "data":self.COIN_CONFIG,"message": "อัพเดทเหรียญ"})
-        elif command == "reset":
-            self.COIN_CONFIG['error'] = 0
-            self.COIN_CONFIG['current_credit'] = 0
-            self.COIN_CONFIG['bill_pulse_count'] = 0
-            self.save_coin_config()
-            self._publish_mqtt_message(MQTT_TOPIC_RESPONSE,{"status": "success", "message": "รีเซ็ตข้อมูล"})
+            stock_delta = self._unflushed_stock_delta
+            credit_delta = self._unflushed_credit_delta
+            error_delta = self._unflushed_error_delta
 
-        elif command == "reboot":
-            self._publish_mqtt_message(
-                MQTT_TOPIC_RESPONSE,
-                {"status": "success", "message": "รีสตาร์ทเครื่อง"}
-            )
-            import os
-            time.sleep(1)
-            os.system('sudo reboot')
-        elif command == "dispense":
-            value = command_payload.get("value")
-            transaction_id = command_payload.get("by")
-            if isinstance(value, int) and value > 0:
-                self.dispense_coins_mqtt(value, transaction_id)
-            else:
-                self._publish_mqtt_message(MQTT_TOPIC_RESPONSE,{"status": "error", "message": "ค่า value ไม่ถูกต้อง"})
-        else:
-            self._publish_mqtt_message(MQTT_TOPIC_RESPONSE,{"status": "error", "command": command, "message": "คำสั่งไม่ถูกต้อง"})
-            
-    def _send_status(self):
-        self.load_coin_config()
-        payload = {
-            "status": "online",
-            "device_id": DEVICE_ID,
-            "ip_address": get_ip(),
-            "message":"เรียกดูสถานะ",
-            "temp": get_temp(),
-            "is_dispensing_active": self.is_dispensing_active,
-            "coins_dispensed_count": self.coins_dispensed_count,
-            "coins_to_dispense_target": self.coins_to_dispense_target,
-            "current_credit": self.COIN_CONFIG.get('current_credit', 0),
-            "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
-            "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-        }
-        self._publish_mqtt_message(MQTT_TOPIC_RESPONSE, payload)
-        return payload
-
-    def _setup_mqtt(self):
-        try:
-            client = mqtt.Client(client_id=MQTT_CLIENT_ID)
-            client.on_connect = self._on_connect
-            client.on_message = self._on_message
-            will_payload = {"version": APP_VERSION, "status": "offline", "datetime": str(datetime.now(bangkok_tz)).split('.')[0], "ip_address": get_ip(), "temp": get_temp()}
-            client.will_set(f"coin_machine/{DEVICE_ID}/status", payload=json.dumps(will_payload), qos=1, retain=True)
-            client.connect_async(MQTT_BROKER, MQTT_PORT, 60)
-            client.loop_start()
-            print("[CoinDispenser] [MQTT] Attempting to connect...")
-            return client
-        except Exception as e:
-            print(f"[CoinDispenser] [MQTT] Error setting up client: {e}")
-            return None
-
-    def _on_connect(self, client, userdata, flags, rc):
-        if rc == 0:
-            client.subscribe(MQTT_TOPIC_COMMAND, qos=1)
-            print(f"[CoinDispenser] [MQTT] Subscribed to {MQTT_TOPIC_COMMAND}")
-            now_in_bangkok = datetime.now(bangkok_tz)
-            payload = {"version": APP_VERSION, "status": "online", "datetime": str(now_in_bangkok).split('.')[0], "ip_address": get_ip(), "temp": get_temp(),"config":self.COIN_CONFIG}
-            client.publish(f"coin_machine/{DEVICE_ID}/status", json.dumps(payload), qos=1, retain=True).wait_for_publish(timeout=2)
-            print("[CoinDispenser] [MQTT] Connected to Broker successfully!")
-        else:
-            print(f"[CoinDispenser] [MQTT] Failed to connect, return code {rc}")
-            
-    def _on_message(self, client, userdata, msg):
-        topic = msg.topic
-        try:
-            payload = json.loads(msg.payload.decode('utf-8'))
-            print(f"[CoinDispenser] [MQTT] Received message on topic {topic}: {payload}")
-            if topic == MQTT_TOPIC_COMMAND:
-                self._handle_command(payload)
-        except json.JSONDecodeError:
-            print(f"[CoinDispenser] [MQTT] Received non-JSON message on topic {topic}: {msg.payload.decode('utf-8')}")
-        except Exception as e:
-            print(f"[CoinDispenser] [MQTT] Error processing message: {e}")
-
-    def _publish_mqtt_message(self, topic, payload):
-        if self.mqtt_client and self.mqtt_client.is_connected():
             try:
-                self.mqtt_client.publish(topic, json.dumps(payload), qos=0).wait_for_publish(timeout=1)
-                print(f"[CoinDispenser] [MQTT] Successfully sent message to topic '{topic}'")
-            except Exception as e:
-                print(f"[CoinDispenser] [MQTT] Error publishing message: {e}")
-        else:
-            print("[CoinDispenser] [MQTT] Client not connected. Cannot publish message. (Offline Mode)")
+                with cross_process_file_lock(self._COIN_LOCK_FILE):
+                    disk_data = self._default_coin_config()
+                    if os.path.exists(self.COIN_CONFIG_FILE):
+                        try:
+                            with open(self.COIN_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                                loaded = json.load(f)
+                            if isinstance(loaded, dict) and loaded.get('status') != 'error':
+                                disk_data.update(loaded)
+                        except Exception as read_err:
+                            print(f"[Config] Warning reading existing coin config, using RAM state: {read_err}")
+                            disk_data.update(self.COIN_CONFIG)
 
-    # --- Save Transaction Log ---
+                    if direct_assigned_stock is not None:
+                        new_stock = direct_assigned_stock
+                    else:
+                        new_stock = max(0, int(disk_data.get('coin_stock', 0)) + stock_delta)
+
+                    disk_data['datetime'] = now_bangkok_str()
+                    disk_data['coin_stock'] = new_stock
+                    disk_data['current_credit'] = float(disk_data.get('current_credit', 0.0)) + credit_delta
+                    disk_data['error'] = max(0, int(disk_data.get('error', 0)) + error_delta)
+                    disk_data['bill_pulse_count'] = int(self.COIN_CONFIG.get('bill_pulse_count', 0))
+                    disk_data['coins_dispensed_count'] = int(self.COIN_CONFIG.get('coins_dispensed_count', 0))
+                    disk_data['status'] = True
+                    disk_data['active'] = True
+
+                    atomic_write_json(self.COIN_CONFIG_FILE, disk_data)
+
+                    self._unflushed_stock_delta = 0
+                    self._unflushed_credit_delta = 0
+                    self._unflushed_error_delta = 0
+                    self.COIN_CONFIG.update(disk_data)
+                    self._last_known_stock_snapshot = new_stock
+                    self.RUN_STATUS['coin_stock'] = new_stock
+                    try:
+                        self._last_synced_coin_mtime = os.path.getmtime(self.COIN_CONFIG_FILE)
+                    except Exception:
+                        pass
+            except Exception as e:
+                print(f"[Config] Error saving config_coin.json: {e}")
+
+        self._update_biller_power_state()
+        if sync_mqtt_status:
+            self._publish_retained_device_status()
+
+    def set_coin_stock(self, new_stock):
+        """Explicitly set coin_stock to an exact non-negative integer."""
+        with self._state_lock:
+            val = max(0, int(new_stock))
+            self._unflushed_stock_delta = 0
+            self.COIN_CONFIG['coin_stock'] = val
+            self._last_known_stock_snapshot = val
+            self.RUN_STATUS['coin_stock'] = val
+            self.save_coin_config(explicit_stock=val)
+            return self.COIN_CONFIG['coin_stock']
+
+    def adjust_coin_stock(self, delta):
+        """Atomically add or subtract coins from the latest persisted coin_stock."""
+        with self._state_lock:
+            self._unflushed_stock_delta += int(delta)
+            self._last_known_stock_snapshot = max(0, self._last_known_stock_snapshot + int(delta))
+            self.COIN_CONFIG['coin_stock'] = self._last_known_stock_snapshot
+            self.RUN_STATUS['coin_stock'] = self._last_known_stock_snapshot
+            self.save_coin_config()
+            return self.COIN_CONFIG['coin_stock']
+
+    def _reset_counters(self):
+        """Reset error, credit, and pulse counters while preserving coin_stock."""
+        with self._state_lock:
+            self._unflushed_credit_delta = 0
+            self._unflushed_error_delta = 0
+            try:
+                with cross_process_file_lock(self._COIN_LOCK_FILE):
+                    disk_data = self._default_coin_config()
+                    if os.path.exists(self.COIN_CONFIG_FILE):
+                        try:
+                            with open(self.COIN_CONFIG_FILE, 'r', encoding='utf-8') as f:
+                                loaded = json.load(f)
+                            if isinstance(loaded, dict):
+                                disk_data.update(loaded)
+                        except Exception:
+                            disk_data.update(self.COIN_CONFIG)
+
+                    disk_data['error'] = 0
+                    disk_data['current_credit'] = 0.0
+                    disk_data['bill_pulse_count'] = 0
+                    disk_data['coins_dispensed_count'] = 0
+                    disk_data['datetime'] = now_bangkok_str()
+                    atomic_write_json(self.COIN_CONFIG_FILE, disk_data)
+                    self.COIN_CONFIG.update(disk_data)
+                    self._last_known_stock_snapshot = int(disk_data.get('coin_stock', 0))
+                    self.RUN_STATUS['coin_stock'] = self._last_known_stock_snapshot
+            except Exception as e:
+                print(f"[Config] Error resetting counters: {e}")
+        self._publish_retained_device_status()
+
+    # =========================================================================
+    # 2. TRANSACTION LOGGING (DEDUPLICATED FOR QR & PARTIAL/FAILED PAYOUTS)
+    # =========================================================================
     def save_transaction_log(self, data):
-        logs = []
-        if os.path.exists(self.TRANSACTION_LOG_FILE):
-            try:
-                with open(self.TRANSACTION_LOG_FILE, 'r', encoding='utf-8') as f:
-                    logs = json.load(f)
-                if not isinstance(logs, list): logs = []
-            except: logs = []
+        """
+        Thread-safe and process-safe write to transactions.json.
+        Updates matching pre-logged QR records in-place with the ACTUAL dispensed coin count
+        (even on partial/failed payouts where e.g. 2 of 10 coins exited) so the ledger
+        and /sales dashboard always reflect real coins dispensed!
+        """
+        entry = dict(data)
+        if 'timestamp' not in entry:
+            entry['timestamp'] = now_bangkok_str()
 
-        if 'timestamp' not in data:
-            data['timestamp'] = str(datetime.now(bangkok_tz)).split('.')[0]
-            
-        logs.append(data)
-        
-        if len(logs) > 500:
-            logs = logs[-500:]
+        ref_candidate = entry.get('refId') or entry.get('comment')
 
         try:
-            with open(self.TRANSACTION_LOG_FILE, 'w', encoding='utf-8') as f:
-                json.dump(logs, f, indent=4, ensure_ascii=False)
-            print(f"[Log] Transaction saved to {self.TRANSACTION_LOG_FILE}")
+            with cross_process_file_lock(self._TXN_LOCK_FILE):
+                logs = []
+                if os.path.exists(self.TRANSACTION_LOG_FILE):
+                    try:
+                        with open(self.TRANSACTION_LOG_FILE, 'r', encoding='utf-8') as f:
+                            loaded = json.load(f)
+                        if isinstance(loaded, list):
+                            logs = loaded
+                    except Exception:
+                        logs = []
+
+                matched_qr_entry = None
+                if (
+                    ref_candidate
+                    and ref_candidate not in ("Biller", "Admin", "Workplace", "พร้อมใช้งาน")
+                    and entry.get('error_msg') != 'over_dispense'
+                ):
+                    for existing in reversed(logs[-20:]):
+                        if not isinstance(existing, dict):
+                            continue
+                        if existing.get('type') == 'qr_payment' and (
+                            existing.get('refId') == ref_candidate
+                            or existing.get('transaction_id') == ref_candidate
+                        ):
+                            matched_qr_entry = existing
+                            break
+
+                if matched_qr_entry is not None:
+                    actual_coins = int(entry.get('coins_dispensed', 0))
+                    target_coins = int(entry.get('coins_target', matched_qr_entry.get('coins', actual_coins)))
+                    matched_qr_entry['status'] = entry.get('status', 'success')
+                    # Overwrite pre-logged target `coins` with ACTUAL coins dispensed!
+                    matched_qr_entry['coins'] = actual_coins
+                    matched_qr_entry['coins_target'] = target_coins
+                    matched_qr_entry['coins_dispensed'] = actual_coins
+                    matched_qr_entry['coin_stock'] = entry.get('coin_stock', self.COIN_CONFIG.get('coin_stock', 0))
+                    if 'coins_shortage' in entry:
+                        matched_qr_entry['coins_shortage'] = entry['coins_shortage']
+                    if 'error_msg' in entry:
+                        matched_qr_entry['error_msg'] = entry['error_msg']
+                        matched_qr_entry['message'] = entry.get('message', matched_qr_entry.get('message'))
+                    if 'retry_count' in entry:
+                        matched_qr_entry['retry_count'] = entry['retry_count']
+                    entry['_merged_amount'] = matched_qr_entry.get('amount', entry.get('amount', 0))
+                    entry['_was_qr_merged'] = True
+                else:
+                    logs.append(entry)
+                    if len(logs) > 500:
+                        logs = logs[-500:]
+
+                atomic_write_json(self.TRANSACTION_LOG_FILE, logs)
+                print(
+                    f"[Log] Transaction saved ({entry.get('type')}, status={entry.get('status')}, "
+                    f"dispensed={entry.get('coins_dispensed')}/{entry.get('coins_target')})"
+                )
         except Exception as e:
             print(f"[Log] Error saving transaction: {e}")
 
+        return entry
+
     def save_run_status(self):
         try:
-            with open(os.path.join(APP_BASE_PATH, 'run_status.json'), 'w') as f:
-                json.dump(self.RUN_STATUS, f, indent=4)
+            with self._state_lock:
+                snapshot = dict(self.RUN_STATUS)
+            atomic_write_json(self.RUN_STATUS_FILE, snapshot)
         except Exception as e:
-            print(f"Saving Error: {e}")
+            print(f"[Status] Saving run_status.json error: {e}")
+
+    # =========================================================================
+    # 3. DISPLAY, BILLER INHIBIT & MOTOR RELAY / DRV8871 CONTROL
+    # =========================================================================
+    def _setup_tm1637(self):
+        try:
+            display = TM1637(clk_pin=self.TM_CLK, dio_pin=self.TM_DIO, brightness=7)
+            print("TM1637 display initialized (async gpiozero mode).")
+            return display
+        except Exception as e:
+            print(f"[TM1637] Initialization failed: {e}. Display disabled.")
+            return None
 
     def show_number_on_display(self, no):
-        if self.TM:
+        if self.TM and self.display:
             try:
-                self.display.clear()
-                self.display.show(str(no))
+                self.display.show(str(no), sync=False)
             except Exception as e:
-                print(f"[TM1637] Error displaying number: {e}")
+                print(f"[TM1637] Error displaying '{no}': {e}")
+
+    def _update_biller_power_state(self):
+        """
+        Enable bill acceptor ONLY when:
+        1. System is NOT currently dispensing coins and dispense queue is empty.
+        2. Remaining coin_stock >= self.MIN_STOCK_FOR_BILLER.
+        """
+        if self._shutdown_event.is_set():
+            if self.biller_power.is_active:
+                self.biller_power.off()
+            return
+
+        with self._state_lock:
+            stock = int(self.COIN_CONFIG.get('coin_stock', 0))
+            busy = self.is_dispensing_active or (not self._dispense_queue.empty())
+            should_enable = (not busy) and (stock >= self.MIN_STOCK_FOR_BILLER)
+
+        if should_enable and not self.biller_power.is_active:
+            self.biller_power.on()
+            print(f"[Hardware] Biller Power ON (stock={stock} >= min={self.MIN_STOCK_FOR_BILLER}).")
+        elif not should_enable and self.biller_power.is_active:
+            self.biller_power.off()
+            reason = "dispensing active" if busy else f"low stock ({stock} < {self.MIN_STOCK_FOR_BILLER})"
+            print(f"[Hardware] Biller Power OFF ({reason}).")
+
+    def _apply_instant_motor_brake_nonblocking(self):
+        if self.USE_DRV8871_HARD_BRAKE and self.RELAY_ACTIVE_HIGH:
+            self.relay.on()
+            self.relay_reload.on()
+        else:
+            self.relay.off()
+            self.relay_reload.off()
+
+    def _release_motor_coast(self):
+        self.relay.off()
+        self.relay_reload.off()
 
     def set_relay_state(self, state):
-        # self.load_coin_config() ออก เพื่อไม่ให้ข้อมูลจากไฟล์มาทับค่าใน RAM ขณะกำลังนับเหรียญ
-        if state:
-            if not self.relay.is_active:
-                self.relay.on()
+        with self._state_lock:
+            if state:
+                now_mono = time.monotonic()
                 self.relay_reload.off()
-                self.relay_start_time = time.time()
+                self.relay.on()
+                self.relay_start_time = now_mono
+                self.last_coin_activity_time = now_mono
                 self.is_dispensing_active = True
-                print(f"[Relay] State set to ON. Started at {self.relay_start_time:.2f}s")
+                print("[Relay] Motor ON.")
             else:
-                print("[Relay] Relay is already ON.")
-        else:
-            self.is_dispensing_active = False
-            if self.relay.is_active:
-                print("[Relay] State set to OFF (Applying Hard Brake for DRV8871).")
-                
-                # --- ลอจิก Hard Brake สำหรับไอซี DRV8871 ---
-                # สั่งจ่ายไฟเข้าทั้ง IN1 และ IN2 ชั่วขณะเพื่อเบรกหัวทิ่ม (ชอร์ตลัดวงจรมอเตอร์)
-                self.relay.on()
-                self.relay_reload.on()
-                time.sleep(0.05) # เวลาเบรก 50 ms (เพียงพอต่อการหยุดแรงเฉื่อยทันที)
-                
-                # จากนั้นก็ปล่อยไฟทั้ง 2 ขา เข้าสู่โหมด Coast (สแตนบายปกติ)
-                self.relay.off()
-                self.relay_reload.off()
-                # ------------------------------------------
-                
+                was_active = self.relay.is_active or self.is_dispensing_active
+                self.is_dispensing_active = False
                 self.relay_start_time = 0.0
-                self.show_number_on_display(0)
-            else:
-                print("[Relay] Relay is already OFF.")
-                self.show_number_on_display(0)
-            
-    def _coin_sensor_callback(self):
-        if self.is_dispensing_active:
-            self.coins_dispensed_count += 1
-            
-            # 1. เช็คเป้าหมายและ "ตัดไฟ Relay ทันที" เพื่อหยุดมอเตอร์
-            if self.coins_dispensed_count >= self.coins_to_dispense_target:
-                self.set_relay_state(False)
-                print("[Coin] Target reached. Relay stopped instantly.")
-            
-            # 2. จัดการลด Stock ใน RAM ทันที (ยังไม่เซฟลงไฟล์เพื่อลดอาการกระตุก)
-            current_stock = self.COIN_CONFIG.get('coin_stock', 0)
-            self.COIN_CONFIG['coin_stock'] = max(0, current_stock - 1)
-            self.COIN_CONFIG['coins_dispensed_count'] = self.coins_dispensed_count
-            self.COIN_CONFIG['current_credit'] += 1 
+                self.last_coin_activity_time = 0.0
 
-            print(f"[Coin] Detected: {self.coins_dispensed_count} / {self.coins_to_dispense_target}. Stock left: {self.COIN_CONFIG['coin_stock']}")
-
-            self.RUN_STATUS['status'] = 'dispensed'
-            self.RUN_STATUS['coins_dispensed_count'] = self.coins_dispensed_count
-            self.RUN_STATUS['coins_to_dispense_target'] = self.coins_to_dispense_target
-            self.RUN_STATUS['coin_stock'] = self.COIN_CONFIG['coin_stock']
-            self.RUN_STATUS['message'] = self.message
-
-            # 3. แจ้งเตือนและบันทึกข้อมูลแบบเต็มๆ เมื่อจ่ายครบจำนวน
-            if self.coins_dispensed_count >= self.coins_to_dispense_target:
-                self.save_coin_config() # เซฟลงไฟล์แค่รอบเดียวเมื่อจ่ายเสร็จ
-                self.save_run_status()
-                
-                log_data = {
-                    "type": "dispense",
-                    "status": "success",
-                    "message": "การจ่ายเหรียญ สำเร็จ",
-                    "comment": self.message,
-                    "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
-                    "amount": self.current_transaction_bill_value,
-                    "coins_target": self.coins_to_dispense_target,
-                    "coins_dispensed": self.coins_dispensed_count,
-                    "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-                }
-                self.save_transaction_log(log_data)
-                self._publish_mqtt_message(
-                    MQTT_TOPIC_EXCHANGE_SUCCESS,
-                    {
-                        "version": APP_VERSION, "device_id": DEVICE_ID, "action": "bill_exchange_success",
-                        "comment": self.message,
-                        "status": "success", 
-                        "message": f"จ่ายเหรียญ จำนวน  {self.coins_to_dispense_target} สำเร็จ",
-                        "type": "biller",
-                        "temp": get_temp(),  
-                        "ip_address": get_ip(),
-                        "amount": self.current_transaction_bill_value,
-                        "bill_value_received": self.current_transaction_bill_value,
-                        "coins_dispensed_target": self.coins_to_dispense_target,
-                        "coins_dispensed_actual": self.coins_dispensed_count,
-                        "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-                    }
-                )
-                
-                # Reset สถานะเตรียมรับรอบถัดไป
-                self.current_transaction_bill_value = 0
-                self.coins_dispensed_count = 0
-                self.retry_attempt = 0
-                self.coins_to_dispense_target = 0
-                self.RUN_STATUS['status'] = 'success'
-                self.RUN_STATUS['comment'] = "biller"
-                self.RUN_STATUS['message'] = log_data['message']
-                self.RUN_STATUS['bill_pulse_count'] = 0
-                self.RUN_STATUS['coins_dispensed_count'] = self.coins_dispensed_count
-                self.RUN_STATUS['coins_to_dispense_target'] = self.coins_to_dispense_target
-                self.save_run_status()
+        if state:
+            self._update_biller_power_state()
         else:
-            # 4. กรณีเหรียญตกเกิน (Over-dispense) หรือมอเตอร์เบรกไม่ทัน
-            print("[Coin] Warning: Extra coin detected (Over-dispense)!")
-            
-            # หักสต็อกเหรียญให้ตรงความจริง
-            current_stock = self.COIN_CONFIG.get('coin_stock', 0)
-            self.COIN_CONFIG['coin_stock'] = max(0, current_stock - 1)
-            self.save_coin_config()
-            
-            # บันทึกลงประวัติว่าจ่ายเกิน
-            log_data = {
-                "type": "dispense",
-                "status": "error",
-                "error_msg": "over_dispense",
-                "message": "เหรียญจ่ายเกิน (ไหลตกเอง/มอเตอร์เบรกไม่ทัน)",
-                "coin_stock": self.COIN_CONFIG['coin_stock'],
-                "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-            }
-            self.save_transaction_log(log_data)
-            
-            self.RUN_STATUS['comment'] = log_data['error_msg']
-            self.RUN_STATUS['message'] = log_data['message']
+            if was_active:
+                if self.USE_DRV8871_HARD_BRAKE and self.RELAY_ACTIVE_HIGH:
+                    self.relay.on()
+                    self.relay_reload.on()
+                    time.sleep(self.BRAKE_DURATION_SEC)
+                self._release_motor_coast()
+                print("[Relay] Motor OFF (Braked & Released).")
+            else:
+                self._release_motor_coast()
+            self.show_number_on_display(0)
+            self._update_biller_power_state()
 
-            # ยิง MQTT แจ้งเตือน Error
-            self._publish_mqtt_message(
-                MQTT_TOPIC_EXCHANGE_ERROR,
-                {
-                    "version": APP_VERSION, 
-                    "device_id": DEVICE_ID, 
-                    "action": "over_dispense",
-                    "status": "error", 
-                    "coins_dispensed_count ":self.coins_dispensed_count,
-                    "coins_to_dispense_target":self.coins_to_dispense_target,
-                    "over_dispense": self.coins_dispensed_count - self.coins_to_dispense_target ,
-                    "message": "ตรวจพบเหรียญจ่ายเกิน (มอเตอร์เบรกไม่ทัน หรือไหลตกลงมาเอง)",
-                    "type": "coin_sensor_error",
-                    "temp": get_temp(), 
-                    "ip_address": get_ip(),
-                    "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-                }
-            )
+    # =========================================================================
+    # 4. OPTICAL COIN SENSOR CALLBACKS (TRAILING-EDGE + REAL-TIME DEDUCTION)
+    # =========================================================================
+    def _on_coin_pulse_leading(self):
+        now = time.monotonic()
+        if now < self._ignore_coin_sensor_until:
+            return
+        self._coin_pulse_start_mono = now
 
-    # Callback
-    def _biler_sensor_callback(self):
-        self.bill_pulse_count += 1
-        self.last_bill_pulse_time = time.time()
-        
-        # ทดเลขใน RAM อย่างเดียว ไม่อ่าน/เขียนไฟล์ตรงนี้เพื่อลด I/O Block
-        self.COIN_CONFIG['bill_pulse_count'] = self.bill_pulse_count
-        self.show_number_on_display(self.bill_pulse_count)
-        self.RUN_STATUS['bill_pulse_count'] = self.bill_pulse_count
-        print(f"[Biller] Pulse Detected! Current count: {self.bill_pulse_count}")
+    def _on_coin_pulse_trailing(self):
+        now = time.monotonic()
+        if now < self._ignore_coin_sensor_until:
+            self._coin_pulse_start_mono = None
+            return
 
-    def _process_biller_pulses(self):
-        self.load_coin_config()
-        while True:
-            if self.bill_pulse_count > 0 and (time.time() - self.last_bill_pulse_time) > self.BILL_PULSE_TIMEOUT:
-                print(f"[Biller Processor] Pulse counting finished. Total pulses: {self.bill_pulse_count}")
-                
-                # เขียนลงไฟล์แค่ตอนรับแบงก์จบเรียบร้อยแล้ว
-                self.save_coin_config()
-                
-                detected_bill_value = self.BILL_PULSE_MAPPING.get(self.bill_pulse_count)
-                if detected_bill_value:
-                    if not self.is_dispensing_active:
-                        self.current_transaction_bill_value = detected_bill_value
-                        
-                        num_coins_to_dispense = detected_bill_value // self.COIN_PER_BAHT_RATIO
-                        
-                        current_stock = self.COIN_CONFIG.get('coin_stock', 0)
-                        if current_stock >= num_coins_to_dispense:
-                             self.start_dispensing(num_coins_to_dispense, "Biller")
-                        else:
-                             print(f"[Biller Processor] Not enough stock! Needed {num_coins_to_dispense}, Have {current_stock}")
-                             self.start_dispensing(num_coins_to_dispense, "Biller")
-                    else:
-                        print(f"[Biller Processor] Received {detected_bill_value} Baht but dispensing is active. Ignoring.")
-                else:
-                    print(f"[Biller Processor] Unknown/Glitch pulse count: {self.bill_pulse_count}. Ignoring to prevent money loss.")
+        start = self._coin_pulse_start_mono
+        self._coin_pulse_start_mono = None
 
-                self.bill_pulse_count = 0
-                self.last_bill_pulse_time = 0
-            time.sleep(0.01)
+        if start is None:
+            return
 
-    def dispense_coins_mqtt(self, value, transaction_id):
-        if transaction_id: 
-            self.message = transaction_id
-            
-        if self.is_dispensing_active:
-            message = "ไม่สามารถทำรายการได้: เครื่องกำลังจ่ายเหรียญอยู่"
-            print(f"[MQTT Dispense] {message}")
-            self._publish_mqtt_message(
-                MQTT_TOPIC_RESPONSE,
-                {"status": "error", "command": "dispense", "message": message, "transaction_id": transaction_id}
+        pulse_width = now - start
+        if pulse_width < self.COIN_MIN_PULSE_SEC:
+            print(f"[Coin Filter] Rejected short noise spike ({pulse_width * 1000:.2f} ms)")
+            return
+
+        if pulse_width > self.COIN_MAX_PULSE_SEC:
+            print(f"[Coin Filter] Ignored stuck-beam release ({pulse_width * 1000:.1f} ms)")
+            return
+
+        if (now - self._last_valid_coin_mono) < self.COIN_COOLDOWN_SEC:
+            print(
+                f"[Coin Filter] Rejected double-bounce ({(now - self._last_valid_coin_mono) * 1000:.2f} ms after prior coin)"
             )
             return
-            
-        # รีโหลดไฟล์คอนฟิกเพื่อดึงสต็อกล่าสุดก่อนเริ่มจ่าย
-        self.load_coin_config()
 
-        num_coins_to_dispense = value // self.COIN_PER_BAHT_RATIO
-        self.current_transaction_bill_value = value
-        
-        current_stock = self.COIN_CONFIG.get('coin_stock', 0)
-        if current_stock < num_coins_to_dispense:
-            print(f"[MQTT Dispense] Stock might be low. {current_stock} < {num_coins_to_dispense}")
-        
-        if self.start_dispensing(num_coins_to_dispense, "Admin"):
-            message = f"เริ่มจ่ายเหรียญจำนวน {num_coins_to_dispense} เหรียญ"
-            status = "success"
-            print(f"[MQTT Dispense] {message}")
-            # เอาการส่ง MQTT จังหวะยืนยันการรับคำสั่ง (ACK) ออก 
-            # เพื่อให้เหลือส่งแค่ตอนจบการจ่ายเหรียญรอบเดียวใน _coin_sensor_callback
-        else:
-            message = "ไม่สามารถเริ่มการจ่ายเหรียญได้"
-            status = "error"
-            print(f"[MQTT Dispense] {message}")
-            self._publish_mqtt_message(
-                MQTT_TOPIC_RESPONSE,
-                {"status": "error", "command": "dispense", "message": message, "transaction_id": transaction_id,"coin_stock": self.COIN_CONFIG.get('coin_stock', 0)}
-            )
-            # --- Log Transaction (Error) ---
-            log_data = {
-                "type": "dispense_coins_mqtt",
-                "status": status,
-                "message": message,
-                "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
-                "amount": self.current_transaction_bill_value,
-                "coins_target": self.coins_to_dispense_target,
-                "coins_dispensed": self.coins_dispensed_count,
-                "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-            }
-            self.save_transaction_log(log_data)
+        self._last_valid_coin_mono = now
+        self._handle_verified_coin(now)
 
-    def check_status(self):
-        print(self.RUN_STATUS)
-        self.save_run_status()
-        return self.RUN_STATUS
+    def _coin_sensor_callback(self):
+        self._handle_verified_coin(time.monotonic())
 
-    def _monitor_relay_timeout(self):
-        print("[Relay Timeout Monitor] Thread started.")
-        while True:
-            if self.is_dispensing_active and self.relay_start_time > 0:
-                elapsed_time = time.time() - self.relay_start_time
-                if elapsed_time > self.RELAY_MAX_ACTIVE_TIME:
-                    print(f"[Relay Timeout Monitor] Relay active for {elapsed_time:.2f}s, exceeding max {self.RELAY_MAX_ACTIVE_TIME}s.")
-                    self.set_relay_state(False)
-                    # Check if the number of coins dispensed is less than the target
-                    if self.coins_dispensed_count < self.coins_to_dispense_target:
-                        print(f"[Relay Timeout Monitor] Dispensed {self.coins_dispensed_count} coins, but target was {self.coins_to_dispense_target}.")
-                        # Retry logic
-                        if self.retry_attempt < self.MAX_RETRY_ATTEMPTS:
-                            self.retry_attempt += 1
-                            print(f"[Relay Timeout Monitor] Retrying dispensing... Attempt {self.retry_attempt}/{self.MAX_RETRY_ATTEMPTS}")
-                            remaining_coins = self.coins_to_dispense_target - self.coins_dispensed_count
-                            
-                            log_data = {
-                                "type": "dispense",
-                                "status": "error",
-                                "comment":self.message,
-                                "message":"การจ่ายเหรียญ ครั้งที่ 1 ไม่สำเร็จ",
-                                "error_msg": "timeout_incomplete_dispense","coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
-                                "amount": self.current_transaction_bill_value,
-                                "coins_target": self.coins_to_dispense_target,
-                                "coins_dispensed": self.coins_dispensed_count,"timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-                            }
-                            self.save_transaction_log(log_data)
-                            self.relay.off()
-                            time.sleep(0.2)
-                            self.relay_reload.on()
-                            time.sleep(0.2)
-                            self.relay_reload.off()
-                            self.start_dispensing(remaining_coins,self.message)
-                            continue 
-                        else:
-                            mynotcoin = self.coins_to_dispense_target - self.coins_dispensed_count
-                            self.COIN_CONFIG['error'] = self.COIN_CONFIG['error'] + mynotcoin
-                            self.save_coin_config()
-                            print(f"[Relay Timeout Monitor] Max retry attempts ({self.MAX_RETRY_ATTEMPTS}) reached. Aborting.")
-                            
-                            log_data = {
-                                "type": "dispense",
-                                "status": "error",
-                                "message":"การจ่ายเหรียญ ครั้งที่ 2 ไม่สำเร็จ",
-                                "comment":self.message,"coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
-                                "error_msg": "timeout_incomplete_dispense",
-                                "amount": self.current_transaction_bill_value,
-                                "coins_target": self.coins_to_dispense_target,
-                                "coins_dispensed": self.coins_dispensed_count,"timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-                            }
-                            self.save_transaction_log(log_data)
+    def _handle_verified_coin(self, now_mono):
+        """
+        Deducts 1 coin from stock in RAM immediately on every physical coin exit,
+        and queues a non-blocking SAVE_PROGRESS flush so config_coin.json on disk
+        is updated right away (even if the payout later fails/jams or power is lost!).
+        """
+        finalize_snapshot = None
+        over_dispense_snapshot = None
+        should_queue_progress_flush = False
+        display_val = None
 
-                            self._publish_mqtt_message(
-                                MQTT_TOPIC_EXCHANGE_ERROR,
-                                {
-                                    "version": APP_VERSION, 
-                                    "device_id": DEVICE_ID, 
-                                    "action": "bill_exchange_error",
-                                    "type":"dispense",
-                                    "comment":self.message,"coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
-                                    "temp":get_temp(),"ip_address":get_ip(),
-                                    "status": "error", "message": f"เกิดข้อผิดพลาด: จ่ายเหรียญไม่ครบ ({self.coins_dispensed_count}/{self.coins_to_dispense_target}) หลังจากการลองใหม่",
-                                    "bill_value_received": self.current_transaction_bill_value,
-                                    "coins_dispensed_target": self.coins_to_dispense_target,
-                                    "coins_dispensed_actual": self.coins_dispensed_count,
-                                    "timestamp": str(datetime.now(bangkok_tz)).split('.')[0]
-                                }
-                            )
-                            self.RUN_STATUS['status'] = 'error'
-                            self.RUN_STATUS['bill_pulse_count'] = self.bill_pulse_count
-                            self.RUN_STATUS['coins_dispensed_count'] = self.coins_dispensed_count
-                            self.RUN_STATUS['coins_to_dispense_target'] = self.coins_to_dispense_target
-                            self.save_run_status()
+        with self._state_lock:
+            self._unflushed_stock_delta -= 1
+            current_stock = max(0, int(self.COIN_CONFIG.get('coin_stock', 0)) - 1)
+            self.COIN_CONFIG['coin_stock'] = current_stock
+            self._last_known_stock_snapshot = current_stock
+            self.RUN_STATUS['coin_stock'] = current_stock
+
+            if self.is_dispensing_active:
+                self.coins_dispensed_count += 1
+                self.last_coin_activity_time = now_mono
+                self._unflushed_credit_delta += 1
+                self.COIN_CONFIG['current_credit'] = float(self.COIN_CONFIG.get('current_credit', 0.0)) + 1.0
+                self.COIN_CONFIG['coins_dispensed_count'] = self.coins_dispensed_count
+
+                self.RUN_STATUS['status'] = 'dispensed'
+                self.RUN_STATUS['coins_dispensed_count'] = self.coins_dispensed_count
+                self.RUN_STATUS['coins_to_dispense_target'] = self.coins_to_dispense_target
+                self.RUN_STATUS['message'] = self.message
+
+                remaining = max(0, self.coins_to_dispense_target - self.coins_dispensed_count)
+                display_val = remaining
+
+                if self.coins_dispensed_count >= self.coins_to_dispense_target:
+                    self.is_dispensing_active = False
+                    self.relay_start_time = 0.0
+                    self.last_coin_activity_time = 0.0
+                    self._apply_instant_motor_brake_nonblocking()
+
+                    finalize_snapshot = {
+                        "source_type": self.current_source_type,
+                        "comment": self.message,
+                        "coin_stock": current_stock,
+                        "amount": self.current_transaction_bill_value,
+                        "coins_target": self.coins_to_dispense_target,
+                        "coins_dispensed": self.coins_dispensed_count,
+                        "retry_count": self.retry_attempt,
+                        "timestamp": now_bangkok_str(),
+                    }
 
                     self.current_transaction_bill_value = 0
                     self.coins_dispensed_count = 0
                     self.coins_to_dispense_target = 0
                     self.retry_attempt = 0
 
-            time.sleep(0.1)
-            
-    def start_dispensing(self, num_coins,message):
-        if message : self.message = message
-        if self.is_dispensing_active:
-            print("[Dispenser] Already dispensing. Please wait.")
+                    self.RUN_STATUS['status'] = 'success'
+                    self.RUN_STATUS['comment'] = finalize_snapshot['source_type']
+                    self.RUN_STATUS['message'] = "การจ่ายเหรียญ สำเร็จ"
+                    self.RUN_STATUS['bill_pulse_count'] = 0
+                    self.RUN_STATUS['coins_dispensed_count'] = 0
+                    self.RUN_STATUS['coins_to_dispense_target'] = 0
+                else:
+                    if not self._progress_flush_queued:
+                        self._progress_flush_queued = True
+                        should_queue_progress_flush = True
+            else:
+                over_dispense_snapshot = {
+                    "coin_stock": current_stock,
+                    "timestamp": now_bangkok_str(),
+                }
+                self.RUN_STATUS['comment'] = 'over_dispense'
+                self.RUN_STATUS['message'] = "เหรียญจ่ายเกิน (ไหลตกเอง/มอเตอร์เบรกไม่ทัน)"
+
+        if display_val is not None:
+            self.show_number_on_display(display_val)
+
+        if finalize_snapshot is not None:
+            print(
+                f"[Coin] Target reached ({finalize_snapshot['coins_dispensed']}/{finalize_snapshot['coins_target']}). "
+                f"Motor brake engaged. Stock left: {finalize_snapshot['coin_stock']}"
+            )
+            self._worker_queue.put(("FINALIZE_SUCCESS", finalize_snapshot))
+        elif over_dispense_snapshot is not None:
+            print(f"[Coin] Warning: Extra coin detected (Over-dispense)! Stock left: {over_dispense_snapshot['coin_stock']}")
+            self._worker_queue.put(("OVER_DISPENSE", over_dispense_snapshot))
+        else:
+            print(
+                f"[Coin] Counted: {self.RUN_STATUS['coins_dispensed_count']} / "
+                f"{self.RUN_STATUS['coins_to_dispense_target']} (Stock: {self.RUN_STATUS['coin_stock']})"
+            )
+            if should_queue_progress_flush:
+                self._worker_queue.put(("SAVE_PROGRESS", None))
+
+    # =========================================================================
+    # 5. BACKGROUND I/O & MQTT WORKER (KEEPS GPIO CALLBACKS NON-BLOCKING)
+    # =========================================================================
+    def _io_worker_loop(self):
+        while not self._shutdown_event.is_set():
+            try:
+                event_type, snap = self._worker_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            try:
+                if event_type == "SAVE_PROGRESS":
+                    with self._state_lock:
+                        self._progress_flush_queued = False
+                    # Flush live coin deductions to config_coin.json & run_status.json immediately
+                    self.save_coin_config(sync_mqtt_status=False)
+                    self.save_run_status()
+
+                elif event_type == "FINALIZE_SUCCESS":
+                    if self.USE_DRV8871_HARD_BRAKE and self.RELAY_ACTIVE_HIGH:
+                        time.sleep(self.BRAKE_DURATION_SEC)
+                    with self._state_lock:
+                        self._progress_flush_queued = False
+                        if not self.is_dispensing_active:
+                            self._release_motor_coast()
+                    self.show_number_on_display(0)
+
+                    self.save_coin_config(sync_mqtt_status=True)
+                    self.save_run_status()
+
+                    source_type = snap['source_type']
+                    txn_type = "qr_payment" if source_type == "qr_payment" else "dispense"
+                    log_data = {
+                        "type": txn_type,
+                        "source": source_type,
+                        "status": "success",
+                        "message": "การจ่ายเหรียญ สำเร็จ",
+                        "comment": snap['comment'],
+                        "coin_stock": self.COIN_CONFIG.get('coin_stock', snap['coin_stock']),
+                        "amount": snap['amount'],
+                        "coins": snap['coins_dispensed'],
+                        "coins_target": snap['coins_target'],
+                        "coins_dispensed": snap['coins_dispensed'],
+                        "retry_count": snap['retry_count'],
+                        "timestamp": snap['timestamp'],
+                    }
+                    if source_type == "qr_payment" and snap['comment']:
+                        log_data['refId'] = snap['comment']
+
+                    saved_entry = self.save_transaction_log(log_data)
+                    effective_amount = saved_entry.get('_merged_amount', snap['amount'])
+                    effective_type = "qr_payment" if saved_entry.get('_was_qr_merged') else source_type
+
+                    self._publish_mqtt_message(
+                        MQTT_TOPIC_EXCHANGE_SUCCESS,
+                        {
+                            "version": APP_VERSION,
+                            "device_id": DEVICE_ID,
+                            "action": "qr_exchange_success" if effective_type == "qr_payment" else "bill_exchange_success",
+                            "comment": snap['comment'],
+                            "refId": snap['comment'] if effective_type == "qr_payment" else None,
+                            "status": "success",
+                            "message": f"จ่ายเหรียญ จำนวน {snap['coins_dispensed']} สำเร็จ",
+                            "type": effective_type,
+                            "temp": get_temp(),
+                            "ip_address": get_ip(),
+                            "amount": effective_amount,
+                            "bill_value_received": effective_amount,
+                            "coins": snap['coins_dispensed'],
+                            "coins_dispensed": snap['coins_dispensed'],
+                            "coins_dispensed_count": snap['coins_dispensed'],
+                            "coins_dispensed_target": snap['coins_target'],
+                            "coins_dispensed_actual": snap['coins_dispensed'],
+                            "coin_stock": self.COIN_CONFIG.get('coin_stock', snap['coin_stock']),
+                            "timestamp": snap['timestamp'],
+                        },
+                    )
+                    self._update_biller_power_state()
+
+                elif event_type == "OVER_DISPENSE":
+                    self.save_coin_config(sync_mqtt_status=True)
+                    self.save_run_status()
+                    log_data = {
+                        "type": "dispense",
+                        "source": "over_dispense",
+                        "status": "error",
+                        "error_msg": "over_dispense",
+                        "message": "เหรียญจ่ายเกิน (ไหลตกเอง/มอเตอร์เบรกไม่ทัน)",
+                        "amount": 0,
+                        "coins": 1,
+                        "coins_target": 0,
+                        "coins_dispensed": 1,
+                        "coin_stock": self.COIN_CONFIG.get('coin_stock', snap['coin_stock']),
+                        "timestamp": snap['timestamp'],
+                    }
+                    self.save_transaction_log(log_data)
+                    self._publish_mqtt_message(
+                        MQTT_TOPIC_EXCHANGE_ERROR,
+                        {
+                            "version": APP_VERSION,
+                            "device_id": DEVICE_ID,
+                            "action": "over_dispense",
+                            "status": "error",
+                            "coins": 1,
+                            "coins_dispensed": 1,
+                            "coins_dispensed_count": 1,
+                            "coins_dispensed_actual": 1,
+                            "coins_to_dispense_target": 0,
+                            "over_dispense": 1,
+                            "coin_stock": self.COIN_CONFIG.get('coin_stock', snap['coin_stock']),
+                            "message": "ตรวจพบเหรียญจ่ายเกิน (มอเตอร์เบรกไม่ทัน หรือไหลตกลงมาเอง)",
+                            "type": "coin_sensor_error",
+                            "temp": get_temp(),
+                            "ip_address": get_ip(),
+                            "timestamp": snap['timestamp'],
+                        },
+                    )
+                    self._update_biller_power_state()
+
+                elif event_type == "BILLER_GLITCH":
+                    log_data = {
+                        "type": "biller_error",
+                        "source": "biller",
+                        "status": "error",
+                        "error_msg": "invalid_bill_pulses",
+                        "message": f"พัลส์ธนบัตรไม่ตรงค่าที่ตั้งไว้ ({snap['pulses']} พัลส์)",
+                        "bill_pulses": snap['pulses'],
+                        "amount": 0,
+                        "coins": 0,
+                        "coins_target": 0,
+                        "coins_dispensed": 0,
+                        "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
+                        "timestamp": snap['timestamp'],
+                    }
+                    self.save_transaction_log(log_data)
+                    self._publish_mqtt_message(
+                        MQTT_TOPIC_EXCHANGE_ERROR,
+                        {
+                            "version": APP_VERSION,
+                            "device_id": DEVICE_ID,
+                            "action": "invalid_bill_pulses",
+                            "status": "error",
+                            "bill_pulse_count": snap['pulses'],
+                            "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
+                            "message": f"ตรวจพบจำนวนพัลส์ธนบัตรผิดปกติ: {snap['pulses']} พัลส์",
+                            "type": "biller_sensor_error",
+                            "temp": get_temp(),
+                            "ip_address": get_ip(),
+                            "timestamp": snap['timestamp'],
+                        },
+                    )
+            except Exception as e:
+                print(f"[IOWorker] Error handling {event_type}: {e}")
+            finally:
+                self._worker_queue.task_done()
+
+    # =========================================================================
+    # 6. BILL VALIDATOR PULSE FILTERING & SAFE DISPENSE QUEUE
+    # =========================================================================
+    def _on_biller_pulse_leading(self):
+        self._bill_pulse_start_mono = time.monotonic()
+
+    def _on_biller_pulse_trailing(self):
+        now = time.monotonic()
+        start = self._bill_pulse_start_mono
+        self._bill_pulse_start_mono = None
+        if start is None:
+            return
+
+        pulse_width = now - start
+        if pulse_width < self.BILL_MIN_PULSE_SEC:
+            print(f"[Biller Filter] Rejected short noise pulse ({pulse_width * 1000:.2f} ms)")
+            return
+
+        if (now - self._last_valid_bill_pulse_mono) < self.BILL_COOLDOWN_SEC:
+            return
+
+        self._last_valid_bill_pulse_mono = now
+        self._record_biller_pulse(now)
+
+    def _biler_sensor_callback(self):
+        self._record_biller_pulse(time.monotonic())
+
+    def _record_biller_pulse(self, now_mono):
+        with self._state_lock:
+            self.bill_pulse_count += 1
+            self.last_bill_pulse_time = now_mono
+            count = self.bill_pulse_count
+            self.COIN_CONFIG['bill_pulse_count'] = count
+            self.RUN_STATUS['bill_pulse_count'] = count
+
+        if not self.is_dispensing_active:
+            self.show_number_on_display(count)
+        print(f"[Biller] Pulse Detected! Current count: {count}")
+
+    def _process_biller_pulses(self):
+        while not self._shutdown_event.is_set():
+            pulses_to_process = 0
+            now_mono = time.monotonic()
+
+            with self._state_lock:
+                if (
+                    self.bill_pulse_count > 0
+                    and self.last_bill_pulse_time > 0
+                    and (now_mono - self.last_bill_pulse_time) > self.BILL_PULSE_TIMEOUT
+                ):
+                    pulses_to_process = self.bill_pulse_count
+                    self.bill_pulse_count = 0
+                    self.last_bill_pulse_time = 0.0
+                    self.COIN_CONFIG['bill_pulse_count'] = 0
+
+            if pulses_to_process > 0:
+                print(f"[Biller Processor] Pulse train finished. Total pulses: {pulses_to_process}")
+                self.sync_coin_config_if_modified()
+
+                detected_bill_value = self.BILL_PULSE_MAPPING.get(pulses_to_process)
+                if detected_bill_value:
+                    num_coins = detected_bill_value // self.COIN_PER_BAHT_RATIO
+                    self.enqueue_dispense(
+                        num_coins=num_coins,
+                        message="Biller",
+                        amount=detected_bill_value,
+                        source_type="biller",
+                    )
+                else:
+                    print(f"[Biller Processor] Unmapped pulse count: {pulses_to_process}. Logging error.")
+                    self.show_number_on_display("Err")
+                    self._worker_queue.put(
+                        ("BILLER_GLITCH", {"pulses": pulses_to_process, "timestamp": now_bangkok_str()})
+                    )
+                    time.sleep(0.8)
+                    if not self.is_dispensing_active:
+                        self.show_number_on_display(0)
+
+            time.sleep(0.02)
+
+    def enqueue_dispense(self, num_coins, message="Biller", amount=0, source_type="biller"):
+        if num_coins <= 0:
+            return False
+        job = {
+            "num_coins": int(num_coins),
+            "message": message,
+            "amount": amount,
+            "source_type": source_type,
+        }
+        self._dispense_queue.put(job)
+        self._update_biller_power_state()
+        print(
+            f"[Queue] Enqueued dispense job: {num_coins} coins, amount={amount}, source={source_type}, ref={message}"
+        )
+        return True
+
+    def _dispense_queue_loop(self):
+        while not self._shutdown_event.is_set():
+            try:
+                job = self._dispense_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            try:
+                while self.is_dispensing_active and not self._shutdown_event.is_set():
+                    time.sleep(0.05)
+
+                if not self._shutdown_event.is_set():
+                    self.start_dispensing(
+                        num_coins=job['num_coins'],
+                        message=job['message'],
+                        amount=job['amount'],
+                        source_type=job['source_type'],
+                    )
+            except Exception as e:
+                print(f"[Queue] Error starting queued dispense: {e}")
+            finally:
+                self._dispense_queue.task_done()
+
+    # =========================================================================
+    # 7. START DISPENSING & PER-COIN WATCHDOG / ANTI-JAM RETRY
+    # =========================================================================
+    def start_dispensing(self, num_coins, message=None, amount=None, source_type=None, _is_retry=False):
+        num_coins = int(num_coins)
+        if num_coins <= 0:
+            print("[Dispenser] Number of coins to dispense must be > 0.")
             return False
 
-        if num_coins <= 0:
-            print("[Dispenser] Number of coins to dispense must be greater than 0.")
-            if self.coins_to_dispense_target > 0 and self.coins_dispensed_count >= self.coins_to_dispense_target:
-                self.set_relay_state(False)
+        with self._state_lock:
+            if self.is_dispensing_active and not _is_retry:
+                print("[Dispenser] Already dispensing; queueing request instead of dropping.")
+                inferred_source = source_type or self._infer_source_type(message)
+                inferred_amount = (
+                    amount
+                    if amount is not None
+                    else (num_coins * self.COIN_PER_BAHT_RATIO if inferred_source == "qr_payment" else 0)
+                )
+                self.enqueue_dispense(
+                    num_coins=num_coins,
+                    message=message or self.message,
+                    amount=inferred_amount,
+                    source_type=inferred_source,
+                )
+                return True
+
+            if not _is_retry:
+                self.sync_coin_config_if_modified()
+                if message:
+                    self.message = str(message)
+                self.current_source_type = source_type or self._infer_source_type(self.message)
+                if amount is not None:
+                    self.current_transaction_bill_value = amount
+                elif self.current_source_type == "qr_payment":
+                    self.current_transaction_bill_value = num_coins * self.COIN_PER_BAHT_RATIO
+                elif self.current_source_type == "workplace":
+                    self.current_transaction_bill_value = 0
+
+                self.coins_dispensed_count = 0
+                self.coins_to_dispense_target = num_coins
+                self.retry_attempt = 0
+
+            self.is_dispensing_active = True
+            now_mono = time.monotonic()
+            self.relay_start_time = now_mono
+            self.last_coin_activity_time = now_mono
+
+            remaining = max(0, self.coins_to_dispense_target - self.coins_dispensed_count)
+            self.RUN_STATUS['comment'] = "start_dispensing"
+            self.RUN_STATUS['message'] = self.message
+            self.RUN_STATUS['status'] = 'start'
+            self.RUN_STATUS['bill_pulse_count'] = self.bill_pulse_count
+            self.RUN_STATUS['coins_dispensed_count'] = self.coins_dispensed_count
+            self.RUN_STATUS['coins_to_dispense_target'] = self.coins_to_dispense_target
+
+            if self.biller_power.is_active:
+                self.biller_power.off()
+            self.relay_reload.off()
+            self.relay.on()
+
+        self.show_number_on_display(remaining)
+        self.save_run_status()
+        print(
+            f"[Dispenser] Dispensing target={self.coins_to_dispense_target} "
+            f"(remaining={remaining}, source={self.current_source_type}, ref={self.message})"
+        )
+        return True
+
+    def _infer_source_type(self, message):
+        msg = str(message or "").strip()
+        if msg == "Biller":
+            return "biller"
+        if msg == "Admin":
+            return "admin"
+        if msg == "Workplace":
+            return "workplace"
+        if msg and msg != "พร้อมใช้งาน":
+            return "qr_payment"
+        return "biller"
+
+    def _monitor_relay_timeout(self):
+        print("[Relay Watchdog] Thread started.")
+        last_idle_sync = 0.0
+
+        while not self._shutdown_event.is_set():
+            now_mono = time.monotonic()
+            timed_out = False
+
+            with self._state_lock:
+                if self.is_dispensing_active and self.last_coin_activity_time > 0:
+                    idle_elapsed = now_mono - self.last_coin_activity_time
+                    total_elapsed = now_mono - self.relay_start_time if self.relay_start_time > 0 else 0.0
+                    safety_max_total = max(30.0, self.coins_to_dispense_target * 2.5)
+                    if idle_elapsed > self.RELAY_MAX_ACTIVE_TIME or total_elapsed > safety_max_total:
+                        timed_out = True
+
+            if timed_out:
+                self._handle_dispense_timeout()
+            else:
+                if not self.is_dispensing_active and (now_mono - last_idle_sync) >= 1.0:
+                    last_idle_sync = now_mono
+                    self.sync_coin_config_if_modified()
+
+            time.sleep(0.05)
+
+    def _handle_dispense_timeout(self):
+        with self._state_lock:
+            if not self.is_dispensing_active:
+                return
+            self._release_motor_coast()
+            if self.coins_dispensed_count >= self.coins_to_dispense_target:
+                self.is_dispensing_active = False
+                return
+
+            dispensed = self.coins_dispensed_count
+            target = self.coins_to_dispense_target
+            can_retry = self.retry_attempt < self.MAX_RETRY_ATTEMPTS
+            if can_retry:
+                self.retry_attempt += 1
+                attempt_num = self.retry_attempt
+                self._ignore_coin_sensor_until = time.monotonic() + 0.65
+            else:
+                self.is_dispensing_active = False
+                self.relay_start_time = 0.0
+                self.last_coin_activity_time = 0.0
+                shortage = max(0, target - dispensed)
+                self._unflushed_error_delta += shortage
+                self.COIN_CONFIG['error'] = int(self.COIN_CONFIG.get('error', 0)) + shortage
+                self.COIN_CONFIG['coins_dispensed_count'] = dispensed
+
+                fail_snapshot = {
+                    "source_type": self.current_source_type,
+                    "comment": self.message,
+                    "amount": self.current_transaction_bill_value,
+                    "coins_target": target,
+                    "coins_dispensed": dispensed,
+                    "coins_shortage": shortage,
+                    "retry_count": self.retry_attempt,
+                    "timestamp": now_bangkok_str(),
+                }
+
                 self.current_transaction_bill_value = 0
                 self.coins_dispensed_count = 0
                 self.coins_to_dispense_target = 0
                 self.retry_attempt = 0
-            return False
-            
-        if self.coins_dispensed_count == 0:
-            self.coins_to_dispense_target = num_coins
-        self.show_number_on_display(self.coins_to_dispense_target)
-        time.sleep(1)
-        self.RUN_STATUS['comment'] = "start_dispensing"
-        self.RUN_STATUS['message'] = message
-        self.RUN_STATUS['status'] = 'start'
-        self.RUN_STATUS['bill_pulse_count'] = self.bill_pulse_count
-        self.RUN_STATUS['coins_dispensed_count'] = self.coins_dispensed_count
-        self.RUN_STATUS['coins_to_dispense_target'] = self.coins_to_dispense_target
+
+                self.RUN_STATUS['status'] = 'error'
+                self.RUN_STATUS['comment'] = 'timeout_incomplete_dispense'
+                self.RUN_STATUS['message'] = f"จ่ายเหรียญไม่ครบ ({dispensed}/{target})"
+                self.RUN_STATUS['coins_dispensed_count'] = dispensed
+                self.RUN_STATUS['coins_to_dispense_target'] = target
+
+        if can_retry:
+            print(
+                f"[Relay Watchdog] Idle timeout at {dispensed}/{target} coins. "
+                f"Flushing partial coin deduction to disk & running anti-jam retry {attempt_num}/{self.MAX_RETRY_ATTEMPTS}..."
+            )
+            # Persist partial coin deductions (e.g. 80 -> 78) BEFORE starting retry!
+            self.save_coin_config(sync_mqtt_status=True)
+            self.save_run_status()
+
+            time.sleep(0.15)
+            self.relay_reload.on()
+            time.sleep(0.22)
+            self.relay_reload.off()
+            time.sleep(0.18)
+
+            with self._state_lock:
+                self._coin_pulse_start_mono = None
+                self._ignore_coin_sensor_until = time.monotonic() + 0.03
+                if self.coins_dispensed_count < self.coins_to_dispense_target:
+                    now_resume = time.monotonic()
+                    self.is_dispensing_active = True
+                    self.relay_start_time = now_resume
+                    self.last_coin_activity_time = now_resume
+                    self.relay_reload.off()
+                    self.relay.on()
+            return
+
+        # All retries exhausted: persist exact partial coin deduction (e.g. 80 - 2 = 78) & shortage
+        print(
+            f"[Relay Watchdog] Dispense failed ({fail_snapshot['coins_dispensed']}/{fail_snapshot['coins_target']}). "
+            f"Deducted {fail_snapshot['coins_dispensed']} dispensed coins; new stock={self.COIN_CONFIG.get('coin_stock', 0)}."
+        )
+        self.show_number_on_display("Err")
+        self.save_coin_config(sync_mqtt_status=True)
         self.save_run_status()
-        print(f"[Dispenser] Starting to dispense {num_coins} coins...")
-        self.is_dispensing_active = True
-        self.set_relay_state(True)
-        return True
+
+        source_type = fail_snapshot['source_type']
+        txn_type = "qr_payment" if source_type == "qr_payment" else "dispense"
+        log_data = {
+            "type": txn_type,
+            "source": source_type,
+            "status": "error",
+            "error_msg": "timeout_incomplete_dispense",
+            "message": (
+                f"จ่ายเหรียญไม่สำเร็จ จ่ายออกจริง {fail_snapshot['coins_dispensed']}/{fail_snapshot['coins_target']} เหรียญ"
+            ),
+            "comment": fail_snapshot['comment'],
+            "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
+            "amount": fail_snapshot['amount'],
+            "coins": fail_snapshot['coins_dispensed'],
+            "coins_target": fail_snapshot['coins_target'],
+            "coins_dispensed": fail_snapshot['coins_dispensed'],
+            "coins_shortage": fail_snapshot['coins_shortage'],
+            "retry_count": fail_snapshot['retry_count'],
+            "timestamp": fail_snapshot['timestamp'],
+        }
+        if source_type == "qr_payment" and fail_snapshot['comment']:
+            log_data['refId'] = fail_snapshot['comment']
+
+        saved_entry = self.save_transaction_log(log_data)
+        effective_amount = saved_entry.get('_merged_amount', fail_snapshot['amount'])
+        effective_type = "qr_payment" if saved_entry.get('_was_qr_merged') else source_type
+
+        self._publish_mqtt_message(
+            MQTT_TOPIC_EXCHANGE_ERROR,
+            {
+                "version": APP_VERSION,
+                "device_id": DEVICE_ID,
+                "action": "qr_exchange_error" if effective_type == "qr_payment" else "bill_exchange_error",
+                "type": effective_type,
+                "comment": fail_snapshot['comment'],
+                "refId": fail_snapshot['comment'] if effective_type == "qr_payment" else None,
+                "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
+                "temp": get_temp(),
+                "ip_address": get_ip(),
+                "status": "error",
+                "error_msg": "timeout_incomplete_dispense",
+                "message": (
+                    f"เกิดข้อผิดพลาด: จ่ายเหรียญออกจริง {fail_snapshot['coins_dispensed']}/{fail_snapshot['coins_target']} เหรียญ "
+                    f"(ตัดสต็อกแล้ว เหลือ {self.COIN_CONFIG.get('coin_stock', 0)} เหรียญ)"
+                ),
+                "bill_value_received": effective_amount,
+                "amount": effective_amount,
+                "coins": fail_snapshot['coins_dispensed'],
+                "coins_dispensed": fail_snapshot['coins_dispensed'],
+                "coins_dispensed_count": fail_snapshot['coins_dispensed'],
+                "coins_dispensed_target": fail_snapshot['coins_target'],
+                "coins_dispensed_actual": fail_snapshot['coins_dispensed'],
+                "coins_shortage": fail_snapshot['coins_shortage'],
+                "timestamp": fail_snapshot['timestamp'],
+            },
+        )
+        self._update_biller_power_state()
+
+    # =========================================================================
+    # 8. MQTT COMMANDS & RETAINED STATUS REPORTING
+    # =========================================================================
+    def _setup_mqtt(self):
+        try:
+            try:
+                client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=MQTT_CLIENT_ID)
+            except AttributeError:
+                client = mqtt.Client(client_id=MQTT_CLIENT_ID)
+            client.on_connect = self._on_connect
+            client.on_message = self._on_message
+            will_payload = {
+                "version": APP_VERSION,
+                "status": "offline",
+                "datetime": now_bangkok_str(),
+                "ip_address": get_ip(),
+                "temp": get_temp(),
+            }
+            client.will_set(
+                MQTT_TOPIC_STATUS,
+                payload=json.dumps(will_payload),
+                qos=1,
+                retain=True,
+            )
+            client.connect_async(self.MQTT_BROKER_HOST, self.MQTT_BROKER_PORT, 60)
+            client.loop_start()
+            print("[CoinDispenser] [MQTT] Connecting asynchronously...")
+            return client
+        except Exception as e:
+            print(f"[CoinDispenser] [MQTT] Error setting up client: {e}")
+            return None
+
+    def _publish_retained_device_status(self):
+        """Keep retained MQTT status (`coin_machine/{ID}/status`) synced with real-time coin_stock."""
+        if not (self.mqtt_client and self.mqtt_client.is_connected()):
+            return
+        try:
+            with self._state_lock:
+                cfg_copy = dict(self.COIN_CONFIG)
+            payload = {
+                "version": APP_VERSION,
+                "status": "online",
+                "datetime": now_bangkok_str(),
+                "ip_address": get_ip(),
+                "temp": get_temp(),
+                "coin_stock": cfg_copy.get("coin_stock", 0),
+                "config": cfg_copy,
+            }
+            self.mqtt_client.publish(
+                MQTT_TOPIC_STATUS,
+                json.dumps(payload, ensure_ascii=False),
+                qos=1,
+                retain=True,
+            )
+        except Exception as e:
+            print(f"[CoinDispenser] [MQTT] Error updating retained status: {e}")
+
+    def _on_connect(self, client, userdata, flags, rc):
+        if rc == 0:
+            client.subscribe(MQTT_TOPIC_COMMAND, qos=1)
+            print(f"[CoinDispenser] [MQTT] Subscribed to {MQTT_TOPIC_COMMAND}")
+            self._publish_retained_device_status()
+        else:
+            print(f"[CoinDispenser] [MQTT] Failed to connect, return code {rc}")
+
+    def _on_message(self, client, userdata, msg):
+        topic = msg.topic
+        try:
+            payload = json.loads(msg.payload.decode('utf-8'))
+            print(f"[CoinDispenser] [MQTT] Message on {topic}: {payload}")
+            if topic == MQTT_TOPIC_COMMAND:
+                self._handle_command(payload)
+        except json.JSONDecodeError:
+            print(f"[CoinDispenser] [MQTT] Non-JSON message on {topic}")
+        except Exception as e:
+            print(f"[CoinDispenser] [MQTT] Error processing message: {e}")
+
+    def _publish_mqtt_message(self, topic, payload):
+        if self.mqtt_client and self.mqtt_client.is_connected():
+            try:
+                self.mqtt_client.publish(topic, json.dumps(payload, ensure_ascii=False), qos=1)
+                print(f"[CoinDispenser] [MQTT] Published to '{topic}'")
+            except Exception as e:
+                print(f"[CoinDispenser] [MQTT] Publish error: {e}")
+        else:
+            print(f"[CoinDispenser] [MQTT] Offline; skipped publish to '{topic}'")
+
+    def _handle_command(self, command_payload):
+        command = command_payload.get("command")
+        if command in ("status", "get_status"):
+            return self._send_status()
+        elif command == "display":
+            return self.show_number_on_display(command_payload.get("value"))
+        elif command == "coin_stock":
+            if command_payload.get("message") == "ตั้งค่าเหรียญหน้าตู้":
+                print("[MQTT] Ignored self-echoed local UI coin_stock broadcast.")
+                return self._publish_mqtt_message(
+                    MQTT_TOPIC_RESPONSE,
+                    {"status": "success", "data": self.COIN_CONFIG, "message": "ซิงค์เหรียญหน้าตู้แล้ว"},
+                )
+
+            action = command_payload.get("action", "set")
+            if action == "add":
+                delta = int(command_payload.get("val", command_payload.get("value", 0)))
+                self.adjust_coin_stock(delta)
+            elif action == "sub":
+                delta = int(command_payload.get("val", command_payload.get("value", 0)))
+                self.adjust_coin_stock(-abs(delta))
+            elif action == "clear":
+                self.set_coin_stock(0)
+            else:
+                self.set_coin_stock(int(command_payload.get("value", 0)))
+
+            return self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {"status": "success", "data": self.COIN_CONFIG, "message": "อัพเดทเหรียญ"},
+            )
+        elif command == "reset":
+            self._reset_counters()
+            self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {"status": "success", "data": self.COIN_CONFIG, "message": "รีเซ็ตข้อมูล"},
+            )
+        elif command == "reboot":
+            self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {"status": "success", "message": "รีสตาร์ทเครื่อง"},
+            )
+            time.sleep(1)
+            os.system('sudo reboot')
+        elif command == "dispense":
+            value = command_payload.get("value")
+            transaction_id = command_payload.get("by") or "Admin"
+            try:
+                val_int = int(value)
+            except (TypeError, ValueError):
+                val_int = 0
+            if val_int > 0:
+                self.dispense_coins_mqtt(val_int, transaction_id)
+            else:
+                self._publish_mqtt_message(
+                    MQTT_TOPIC_RESPONSE,
+                    {"status": "error", "message": "ค่า value ไม่ถูกต้อง"},
+                )
+        else:
+            self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {"status": "error", "command": command, "message": "คำสั่งไม่ถูกต้อง"},
+            )
+
+    def _send_status(self):
+        self.load_coin_config()
+        payload = {
+            "status": "online",
+            "device_id": DEVICE_ID,
+            "ip_address": get_ip(),
+            "message": "เรียกดูสถานะ",
+            "temp": get_temp(),
+            "is_dispensing_active": self.is_dispensing_active,
+            "coins_dispensed_count": self.coins_dispensed_count,
+            "coins_to_dispense_target": self.coins_to_dispense_target,
+            "current_credit": self.COIN_CONFIG.get('current_credit', 0),
+            "coin_stock": self.COIN_CONFIG.get('coin_stock', 0),
+            "error": self.COIN_CONFIG.get('error', 0),
+            "biller_enabled": bool(self.biller_power.is_active),
+            "timestamp": now_bangkok_str(),
+        }
+        self._publish_mqtt_message(MQTT_TOPIC_RESPONSE, payload)
+        return payload
+
+    def dispense_coins_mqtt(self, value, transaction_id):
+        with self._state_lock:
+            if self.is_dispensing_active:
+                message = "ไม่สามารถทำรายการได้: เครื่องกำลังจ่ายเหรียญอยู่"
+                print(f"[MQTT Dispense] {message}")
+                self._publish_mqtt_message(
+                    MQTT_TOPIC_RESPONSE,
+                    {
+                        "status": "error",
+                        "command": "dispense",
+                        "message": message,
+                        "transaction_id": transaction_id,
+                    },
+                )
+                return
+
+        self.load_coin_config()
+        num_coins_to_dispense = int(value) // self.COIN_PER_BAHT_RATIO
+        if num_coins_to_dispense <= 0:
+            self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {
+                    "status": "error",
+                    "command": "dispense",
+                    "message": f"ยอดเงิน {value} น้อยกว่าอัตราส่วนเหรียญ ({self.COIN_PER_BAHT_RATIO} บาท/เหรียญ)",
+                    "transaction_id": transaction_id,
+                },
+            )
+            return
+
+        current_stock = int(self.COIN_CONFIG.get('coin_stock', 0))
+        if current_stock < num_coins_to_dispense:
+            message = f"เหรียญในตู้ไม่พอ (ต้องการ {num_coins_to_dispense} เหรียญ, คงเหลือ {current_stock} เหรียญ)"
+            print(f"[MQTT Dispense] {message}")
+            self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {
+                    "status": "error",
+                    "command": "dispense",
+                    "message": message,
+                    "transaction_id": transaction_id,
+                    "coin_stock": current_stock,
+                },
+            )
+            return
+
+        ref_msg = str(transaction_id) if transaction_id else "Admin"
+        if self.start_dispensing(
+            num_coins=num_coins_to_dispense,
+            message=ref_msg,
+            amount=int(value),
+            source_type="admin",
+        ):
+            print(f"[MQTT Dispense] Started dispensing {num_coins_to_dispense} coins (ref={ref_msg})")
+        else:
+            message = "ไม่สามารถเริ่มการจ่ายเหรียญได้"
+            self._publish_mqtt_message(
+                MQTT_TOPIC_RESPONSE,
+                {
+                    "status": "error",
+                    "command": "dispense",
+                    "message": message,
+                    "transaction_id": transaction_id,
+                    "coin_stock": current_stock,
+                },
+            )
+
+    def check_status(self):
+        self.save_run_status()
+        return self.RUN_STATUS
+
+    def shutdown(self):
+        """Cleanly stop hardware, threads, display, and MQTT without rebooting."""
+        self._shutdown_event.set()
+        try:
+            self.set_relay_state(False)
+        except Exception:
+            pass
+        try:
+            if hasattr(self, 'biller_power'):
+                self.biller_power.off()
+        except Exception:
+            pass
+        try:
+            if self.mqtt_client:
+                self.mqtt_client.loop_stop()
+                self.mqtt_client.disconnect()
+        except Exception:
+            pass
+        try:
+            if self.display:
+                self.display.cleanup()
+        except Exception:
+            pass
 
     def run(self):
         try:
             from signal import pause
-            print("Running coin_dispenser_gpio.py directly for testing...")
+            print("Running coin_dispenser.py directly for testing...")
             print("Press Ctrl+C to exit.")
             pause()
         except KeyboardInterrupt:
             print("\nExiting program.")
         except Exception as e:
-            print(f'A critical error occurred: {e}')
-            self.set_relay_state(False)
-            if hasattr(self, 'biller_power'):
-                self.biller_power.off()
-                print("[Hardware] Biller Power (GPIO 13) is OFF due to exception.")
-            if self.mqtt_client:
-                self.mqtt_client.loop_stop()
-                self.mqtt_client.disconnect()
-                print("[CoinDispenser] [MQTT] Disconnected.")
-            if self.display:
-                self.display.clear()
-            import os
+            print(f"A critical error occurred: {e}")
+            self.shutdown()
             time.sleep(3)
             os.system("sudo reboot")
         finally:
-            self.set_relay_state(False)
-            # ตัดไฟบิลเลอร์ทุกครั้งที่ปิดโปรแกรม หรือโปรแกรมแครช
-            if hasattr(self, 'biller_power'):
-                self.biller_power.off()
-                print("[Hardware] Biller Power (GPIO 13) is OFF.")
-            if self.mqtt_client:
-                self.mqtt_client.loop_stop()
-                self.mqtt_client.disconnect()
-                print("[CoinDispenser] [MQTT] Disconnected.")
-            if self.display:
-                self.display.clear()
+            self.shutdown()
             print("Program terminated.")
+
 
 if __name__ == '__main__':
     manager = CoinDispenserManager()
