@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # API หลักตัวควบคุมตรวจสอบสถาณะเครื่อง
 # curl -o /home/pi5/application/api.py http://141.98.19.190:4000/static/coin_machine/api.py
-APP_VERSION = "5.6.0"
+APP_VERSION = "5.7.3"
 import paho.mqtt.client as mqtt
 import time
 import json
