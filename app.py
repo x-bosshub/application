@@ -2,7 +2,7 @@
 # app.py
 # Hybride Version
 
-APP_VERSION = "5.6.0"
+APP_VERSION = "5.7.3"
 import os
 import sys
 import platform
