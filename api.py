@@ -1,78 +1,162 @@
 # -*- coding: utf-8 -*-
-# API หลักตัวควบคุมตรวจสอบสถาณะเครื่อง
+# API หลักตัวควบคุมตรวจสอบสถานะเครื่อง (Web Control Panel Port 5000)
 # curl -o /home/pi5/application/api.py http://141.98.19.190:4000/static/coin_machine/api.py
 APP_VERSION = "5.7.3"
-import paho.mqtt.client as mqtt
-import time
+
+import html
 import json
 import os
-import uuid
-import requests
-import subprocess
-import socket
-import sys
 import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from threading import Thread
+
+import paho.mqtt.client as mqtt
 import pytz
-import html 
+import requests
+from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 bangkok_tz = pytz.timezone('Asia/Bangkok')
-from flask import Flask, request, jsonify, redirect, url_for, session , Response, render_template 
 
 # --- Global / Shared Variables ---
 APP_SCRIPT_NAME = "app.py"
-APP_SCRIPT_PATH = "/home/pi5/application" 
+APP_SCRIPT_PATH = os.environ.get("COIN_APP_BASE_PATH", "/home/pi5/application")
 UPDATE_API_URL = "http://141.98.19.190:4000/api/coin_machine"
+
 
 def get_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0)
     try:
         s.connect(('10.254.254.254', 1))
-        IP = s.getsockname()[0]
+        ip_addr = s.getsockname()[0]
     except Exception:
-        IP = '127.0.0.1' 
+        ip_addr = '127.0.0.1'
     finally:
         s.close()
-    return IP
+    return ip_addr
+
 
 def get_raspberry_pi_serial_number():
     try:
         with open('/sys/firmware/devicetree/base/serial-number', 'r') as f:
-            serial_number = f.read().strip()
-            return serial_number.replace('\u0000','') 
+            serial_number = f.read().strip().replace('\u0000', '')
+            if serial_number:
+                return serial_number
     except FileNotFoundError:
-        try:
-            with open('/proc/cpuinfo', 'r') as f:
-                for line in f:
-                    if line.startswith('Serial'):
-                        return line.split(':')[1].strip()
-        except Exception:
-            return None
-        return None
+        pass
     except Exception:
-        return None
+        pass
 
-DEVICE_ID_RAW = str(get_raspberry_pi_serial_number())
-DEVICE_ID = "api_" + DEVICE_ID_RAW 
+    try:
+        with open('/proc/cpuinfo', 'r') as f:
+            for line in f:
+                if line.startswith('Serial'):
+                    serial = line.split(':')[1].strip()
+                    if serial:
+                        return serial
+    except Exception:
+        pass
+    return "unknown_device"
+
+
+@contextmanager
+def cross_process_file_lock(lock_path):
+    """OS-level flock with 0o666 permissions so root (api.py) and pi5 (app.py) never block or lock each other out."""
+    if fcntl is None:
+        yield
+        return
+    lock_dir = os.path.dirname(lock_path)
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        try:
+            os.fchmod(fd, 0o666)
+        except Exception:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_json(target_path, data):
+    """Atomically write JSON with 0o666 permissions so both root and pi5 retain read/write access."""
+    target_dir = os.path.dirname(target_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=target_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o666)
+        except Exception:
+            pass
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+
+
+DEVICE_ID_RAW = str(get_raspberry_pi_serial_number() or "unknown_device")
+DEVICE_ID = "api_" + DEVICE_ID_RAW
 
 # --- MQTT Configuration ---
 MQTT_BROKER = "141.98.19.212"
 MQTT_PORT = 1883
 COMMAND_TOPIC = f"devices/{DEVICE_ID}/commands"
 STATUS_TOPIC = f"devices/{DEVICE_ID}/status"
+COIN_MACHINE_COMMAND_TOPIC = f"coin_machine/{DEVICE_ID_RAW}/command"
+COIN_MACHINE_RESPONSE_TOPIC = f"coin_machine/{DEVICE_ID_RAW}/response"
 admin_password = "242424"
 
 # --- File Paths ---
-CONFIG_SYSTEM_FILE = "/home/pi5/application/config.json" 
-COIN_STATE_FILE = "/home/pi5/application/config_coin.json" 
-TRANSACTIONS_FILE = "/home/pi5/application/transactions.json" 
+CONFIG_SYSTEM_FILE = os.path.join(APP_SCRIPT_PATH, "config.json")
+COIN_STATE_FILE = os.path.join(APP_SCRIPT_PATH, "config_coin.json")
+TRANSACTIONS_FILE = os.path.join(APP_SCRIPT_PATH, "transactions.json")
+COIN_LOCK_FILE = os.path.join(APP_SCRIPT_PATH, ".coin_state.lock")
+TXN_LOCK_FILE = os.path.join(APP_SCRIPT_PATH, ".transactions.lock")
 
 # --- Flask App Initialization ---
 app = Flask(__name__)
 mqtt_client = None
 mqtt_is_connected = False
-app.secret_key = 'washlover'
+app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'washlover')
+
+
+def publish_coin_machine_mqtt(topic, payload):
+    """ส่งข้อความ MQTT เพื่อซิงค์สต็อกหรือคำสั่งรีเซ็ตไปยัง coin_dispenser.py และ server.py ทันที"""
+    global mqtt_client
+    if mqtt_client is not None:
+        try:
+            if mqtt_client.is_connected():
+                mqtt_client.publish(topic, json.dumps(payload, ensure_ascii=False), qos=1)
+                return True
+        except Exception as e:
+            print(f"[API MQTT] Publish error: {e}")
+    return False
+
 
 # ==========================================
 # MODERN UI & STYLES (SaaS Dashboard Style)
@@ -135,6 +219,13 @@ SHARED_CSS = """
     .stat-title { font-weight: 600; font-size: 1.1rem; }
     .stat-desc { font-size: 0.85rem; color: var(--text-muted); }
 
+    /* Badges */
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; color: #fff; }
+    .badge-cash { background-color: #ea580c; }
+    .badge-qr { background-color: #0284c7; }
+    .badge-admin { background-color: #7c3aed; }
+    .badge-error { background-color: #dc2626; }
+
     /* Forms */
     .form-group { margin-bottom: 1.25rem; }
     label { display: block; font-size: 0.9rem; font-weight: 500; margin-bottom: 0.5rem; color: var(--text-main); }
@@ -185,7 +276,6 @@ SHARED_CSS = """
 </style>
 
 <script>
-    // Global Toast Function
     function showToast(message, type = 'success') {
         const container = document.getElementById('toast-container') || createToastContainer();
         const toast = document.createElement('div');
@@ -220,6 +310,7 @@ SHARED_CSS = """
 </script>
 """
 
+
 def render_sidebar(active_path):
     navs = [
         {"path": "/", "icon": "📊", "label": "Dashboard"},
@@ -234,7 +325,7 @@ def render_sidebar(active_path):
     for n in navs:
         active_class = "active" if active_path == n["path"] else ""
         links_html += f'<a href="{n["path"]}" class="nav-item {active_class}"><span>{n["icon"]}</span> {n["label"]}</a>'
-        
+
     return f"""
     <aside class="sidebar">
         <div class="sidebar-header">
@@ -247,6 +338,7 @@ def render_sidebar(active_path):
         </nav>
     </aside>
     """
+
 
 def get_page_template(title, content, active_path="/"):
     return f"""
@@ -263,7 +355,7 @@ def get_page_template(title, content, active_path="/"):
             {render_sidebar(active_path)}
             <div class="main-wrapper">
                 <header class="topbar">
-                    <div style="font-weight: 500; color: var(--text-muted);">Device ID: {DEVICE_ID_RAW}</div>
+                    <div style="font-weight: 500; color: var(--text-muted);">Device ID: {html.escape(DEVICE_ID_RAW)}</div>
                     <div style="font-size: 0.9rem; background: #e0e7ff; color: var(--primary); padding: 4px 12px; border-radius: 20px; font-weight: 600;">v{APP_VERSION}</div>
                 </header>
                 <main class="content-area">
@@ -274,6 +366,7 @@ def get_page_template(title, content, active_path="/"):
     </body>
     </html>
     """
+
 
 LOGIN_HTML = f"""
 <!DOCTYPE html>
@@ -318,21 +411,24 @@ LOGIN_HTML = f"""
 </html>
 """
 
+
 # --- Backend Logics ---
 def process_command(command):
     action = command.get("action")
-    command_id = command.get("command_id", str(uuid.uuid4())) 
+    command_id = command.get("command_id", str(uuid.uuid4()))
     response = {"command_id": command_id, "action": action}
     try:
-        if action == "get_status": response.update(get_status())
+        if action == "get_status":
+            response.update(get_status())
         elif action == "read_url":
             url_to_read = command.get("url")
             if url_to_read:
                 res = read_url_content(url_to_read)
-                response.update({"status": res['status'], "url": res['url']})
-                if command.get("name") and res['content']:
+                response.update({"status": res['status'], "url": res.get('url', url_to_read)})
+                if command.get("name") and res.get('content'):
                     write_data_file(str(command.get("name")), str(res['content']))
-            else: response.update({"status": "error", "message": "No URL provided for read_url."})
+            else:
+                response.update({"status": "error", "message": "No URL provided for read_url."})
         elif action == "update_firmware":
             response.update(update_firmware())
             os.system("sudo reboot")
@@ -341,72 +437,102 @@ def process_command(command):
             os.system("sudo reboot")
         elif action == "install_bosshub":
             try:
-                # รันคำสั่งติดตั้ง BossHub ใน Background เพื่อป้องกันระบบค้าง
-                cmd = "curl -sSL https://dev.bosshub.io/static/install.sh | sudo bash > /home/pi5/application/bosshub_install.log 2>&1 &"
+                cmd = f"curl -sSL https://dev.bosshub.io/static/install.sh | sudo bash > {os.path.join(APP_SCRIPT_PATH, 'bosshub_install.log')} 2>&1 &"
                 subprocess.Popen(cmd, shell=True, preexec_fn=os.setsid)
                 response.update({"status": "success", "message": "BossHub installation started in background. Please wait, this may take a while."})
             except Exception as e:
                 response.update({"status": "error", "message": str(e)})
-        elif action == "reboot": os.system("sudo reboot")
+        elif action == "reboot":
+            os.system("sudo reboot")
         elif action == "ngrok":
-            subprocess.Popen(['ngrok','http','5000']) 
-            response.update({"message":"run ngrok"})
+            subprocess.Popen(['ngrok', 'http', '5000'])
+            response.update({"message": "run ngrok"})
         elif action == "signin":
-            os.system("/home/pi5/application/connect_advanced.sh")
+            os.system(os.path.join(APP_SCRIPT_PATH, "connect_advanced.sh"))
             time.sleep(1)
             response.update(read_config_file())
-        elif action == "signout": os.system("rpi-connect signout")
-        elif action == "read_config": response.update(read_config_file())
+        elif action == "signout":
+            os.system("rpi-connect signout")
+        elif action == "read_config":
+            response.update(read_config_file())
         elif action == "write_config":
             config_data = command.get("data")
             if config_data:
                 if isinstance(config_data, str):
-                    try: config_data = json.loads(config_data)
-                    except json.JSONDecodeError: return {"status": "error", "message": "Invalid JSON string."}
+                    try:
+                        config_data = json.loads(config_data)
+                    except json.JSONDecodeError:
+                        return {"status": "error", "message": "Invalid JSON string."}
                 response.update(write_config_file(config_data))
-            else: response.update({"status": "error", "message": "No data provided."})
+            else:
+                response.update({"status": "error", "message": "No data provided."})
         elif action == "start_app":
             os.system('export DISPLAY=:0.0')
-            app_to_start_path = command.get("app_path", APP_SCRIPT_PATH)
+            app_to_start_path = command.get("app_path", os.path.join(APP_SCRIPT_PATH, APP_SCRIPT_NAME))
             response.update(start_app(app_to_start_path))
         elif action == "run_shell_command":
             shell_cmd = command.get("cmd")
-            if shell_cmd: response.update(run_shell_command(shell_cmd))
-            else: response.update({"status": "error", "message": "No command provided."})
+            if shell_cmd:
+                response.update(run_shell_command(shell_cmd))
+            else:
+                response.update({"status": "error", "message": "No command provided."})
         elif action == "check_app_status":
             app_name = command.get("app_name", APP_SCRIPT_NAME)
             response.update(check_app_status(app_name))
         elif action == "stop_app_service":
-            stop_app = stop_app_service(APP_SCRIPT_NAME)
-            response.update(check_app_status(stop_app))
-        elif action == "stop_api_service": stop_api_service_flask() 
-        else: response.update({"status": "error", "message": "Unknown command."})
-    except Exception as e: response.update({"status": "error", "message": f"Error: {str(e)}"})
+            stop_app_service(APP_SCRIPT_NAME)
+            response.update(check_app_status(APP_SCRIPT_NAME))
+        elif action == "stop_api_service":
+            stop_api_service_flask()
+        else:
+            response.update({"status": "error", "message": "Unknown command."})
+    except Exception as e:
+        response.update({"status": "error", "message": f"Error: {str(e)}"})
     return response
 
+
 def on_connect(client, userdata, flags, rc):
+    global mqtt_is_connected
     if rc == 0:
+        mqtt_is_connected = True
         client.subscribe(COMMAND_TOPIC)
-        client.publish(STATUS_TOPIC, json.dumps(get_status()))
+        client.publish(STATUS_TOPIC, json.dumps(get_status(), ensure_ascii=False))
+    else:
+        mqtt_is_connected = False
+
+
+def on_disconnect(client, userdata, rc):
+    global mqtt_is_connected
+    mqtt_is_connected = False
+
 
 def on_message(client, userdata, msg):
     try:
-        command = json.loads(msg.payload.decode())
+        command = json.loads(msg.payload.decode('utf-8'))
         response = process_command(command)
         response.update({"client_times": time.time()})
-        client.publish(STATUS_TOPIC, json.dumps(response))
+        client.publish(STATUS_TOPIC, json.dumps(response, ensure_ascii=False))
     except Exception as e:
         client.publish(STATUS_TOPIC, json.dumps({"status": "error", "message": str(e)}))
 
+
 def mqtt_thread_function():
     global mqtt_client
-    mqtt_client = mqtt.Client(client_id=DEVICE_ID)
-    mqtt_client.on_connect = on_connect
-    mqtt_client.on_message = on_message
     try:
-        mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
-        mqtt_client.loop_forever() 
-    except Exception as e: print(f"MQTT Error: {e}")
+        mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=DEVICE_ID)
+    except AttributeError:
+        mqtt_client = mqtt.Client(client_id=DEVICE_ID)
+    mqtt_client.on_connect = on_connect
+    mqtt_client.on_disconnect = on_disconnect
+    mqtt_client.on_message = on_message
+    while True:
+        try:
+            mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
+            mqtt_client.loop_forever(retry_first_connection=True)
+        except Exception as e:
+            print(f"[API MQTT] Connection error, retrying in 5s: {e}")
+            time.sleep(5)
+
 
 def stop_app_service(app_name):
     command = ["pgrep", "-f", f"python.*{app_name}"]
@@ -414,14 +540,18 @@ def stop_app_service(app_name):
     if result.returncode == 0:
         pids = [pid for pid in result.stdout.strip().split('\n') if pid]
         if pids:
-            for pid in pids: subprocess.run(["kill", pid], capture_output=True, text=True, check=False)
+            for pid in pids:
+                subprocess.run(["kill", pid], capture_output=True, text=True, check=False)
             return {"status": "success", "message": f"Stopped {app_name}", "pids": pids}
     return {"status": "not_running", "message": f"{app_name} not running"}
 
+
 def stop_api_service_flask():
     func = request.environ.get('werkzeug.server.shutdown')
-    if func: func() 
+    if func:
+        func()
     return {"status": "success"}
+
 
 def check_app_status(app_name):
     try:
@@ -429,60 +559,76 @@ def check_app_status(app_name):
         result = subprocess.run(command, capture_output=True, text=True, check=False)
         if result.returncode == 0:
             pids = [pid for pid in result.stdout.strip().split('\n') if pid]
-            if pids: return {"status": "running", "app_name": app_name, "pids": pids}
+            if pids:
+                return {"status": "running", "app_name": app_name, "pids": pids}
         return {"status": "not_running", "app_name": app_name}
-    except Exception as e: return {"status": "error", "message": str(e)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 
 def run_shell_command(cmd):
     try:
         result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
-        return {"status": "success" if result.returncode == 0 else "error", "command": cmd, "stdout": result.stdout.strip(), "stderr": result.stderr.strip()}
-    except Exception as e: return {"status": "error", "message": str(e)}
+        return {
+            "status": "success" if result.returncode == 0 else "error",
+            "command": cmd,
+            "stdout": result.stdout.strip(),
+            "stderr": result.stderr.strip(),
+        }
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 
 def get_status():
     try:
-        with open("/sys/class/thermal/thermal_zone0/temp", "r") as f: temp = int(f.read()) / 1000.0
-    except: temp = "N/A"
+        with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
+            temp = int(f.read()) / 1000.0
+    except Exception:
+        temp = "N/A"
     return {
-        "timestamp": time.time(), "device_id": DEVICE_ID_RAW, "status": "online",
-        "device_type": "coin_machine", "serial_number": DEVICE_ID_RAW, "cpu_temp_c": temp,
-        "ip_address": get_ip(), "coin_config": read_coin_cfg(), "main_config": read_config_file(),
-        "firmware_version": APP_VERSION 
+        "timestamp": time.time(),
+        "device_id": DEVICE_ID_RAW,
+        "status": "online",
+        "device_type": "coin_machine",
+        "serial_number": DEVICE_ID_RAW,
+        "cpu_temp_c": temp,
+        "ip_address": get_ip(),
+        "coin_config": read_coin_cfg(),
+        "main_config": read_config_file(),
+        "firmware_version": APP_VERSION,
     }
 
+
 def get_system_metrics():
-    """ ดึงข้อมูลทรัพยากรเครื่องแบบ Native (คงฟังก์ชันเดิมของบอสไว้ทั้งหมด) """
+    """ดึงข้อมูลทรัพยากรเครื่องแบบ Native"""
     metrics = {}
-    
-    # 1. CPU Temp (เดิม)
+
     try:
         with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
             metrics['cpu_temp'] = round(int(f.read()) / 1000.0, 1)
-    except: metrics['cpu_temp'] = 0.0
+    except Exception:
+        metrics['cpu_temp'] = 0.0
 
-    # 2. CPU Usage (เดิม) + เพิ่ม Uptime (ใหม่)
     try:
         load1, _, _ = os.getloadavg()
         cores = os.cpu_count() or 4
         cpu_pct = round((load1 / cores) * 100, 1)
         metrics['cpu_percent'] = min(cpu_pct, 100.0)
-        # เพิ่ม Uptime สำหรับส่งให้ AJAX
         metrics['uptime'] = subprocess.check_output("uptime -p", shell=True, text=True).strip().replace("up ", "")
-    except: 
+    except Exception:
         metrics['cpu_percent'] = 0.0
         metrics['uptime'] = "N/A"
 
-    # 3. RAM Usage (เดิม)
     try:
         ram_cmd = "free -m | awk 'NR==2{printf \"%s,%s,%s\", $2,$3,$3*100/$2 }'"
         ram_info = subprocess.check_output(ram_cmd, shell=True, text=True).strip().split(',')
         metrics['ram_total'] = int(ram_info[0])
         metrics['ram_used'] = int(ram_info[1])
         metrics['ram_percent'] = round(float(ram_info[2]), 1)
-        metrics['ram_desc'] = round(float(ram_info[1])/1024*3,1) # สูตรเดิมของบอส
-    except: metrics['ram_total'] = metrics['ram_used'] = metrics['ram_percent'] = 0
+        metrics['ram_desc'] = round(float(ram_info[1]) / 1024 * 3, 1)
+    except Exception:
+        metrics['ram_total'] = metrics['ram_used'] = metrics['ram_percent'] = 0
 
-    # 4. HDD Usage (เวอร์ชัน Professional ที่บอสเลือกไว้)
     try:
         disk_cmd = "df / --output=size,used,avail,pcent | tail -1"
         disk_info = subprocess.check_output(disk_cmd, shell=True, text=True).strip().split()
@@ -495,91 +641,217 @@ def get_system_metrics():
         metrics['disk_used_gb'] = round(used_kb / (1024 * 1024), 2)
         metrics['disk_free_gb'] = round(avail_kb / (1024 * 1024), 2)
         metrics['disk_percent'] = percent
-        
-        # เก็บค่า lsblk แบบ JSON (เดิม)
+
         lsblk_cmd = "lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS --json"
         metrics['disk_structure'] = json.loads(subprocess.check_output(lsblk_cmd, shell=True, text=True))
     except Exception as e:
         metrics['disk_total_gb'] = metrics['disk_used_gb'] = metrics['disk_free_gb'] = metrics['disk_percent'] = 0
         metrics['disk_error'] = str(e)
 
-    # 5. Network Info (เดิม) + เพิ่ม Network Status สำหรับ AJAX (ใหม่)
     try:
         net_cmd = "cat /proc/net/dev | awk 'NR>2 {print $1, $2, $10}'"
         net_info = subprocess.check_output(net_cmd, shell=True, text=True).strip().split('\n')
-        net_data = [] # สำหรับ HTML เดิม
-        net_list_simple = [] # สำหรับ AJAX ใหม่
+        net_data = []
+        net_list_simple = []
         for line in net_info:
             if line:
                 parts = line.split()
                 if len(parts) >= 3:
                     iface = parts[0].replace(':', '')
-                    if iface in ['eth0', 'wlan0', 'end0']: 
-                        rx_mb = round(int(parts[1]) / (1024**2), 1)
-                        tx_mb = round(int(parts[2]) / (1024**2), 1)
-                        # เก็บแบบ HTML (เดิม)
+                    if iface in ['eth0', 'wlan0', 'end0']:
+                        rx_mb = round(int(parts[1]) / (1024 ** 2), 1)
+                        tx_mb = round(int(parts[2]) / (1024 ** 2), 1)
                         net_data.append(f"<span style='font-weight:600; color:var(--text-main);'>{iface}</span> : ⬇️ {rx_mb} MB | ⬆️ {tx_mb} MB")
-                        # เก็บแบบ Text เรียบๆ (ใหม่)
                         net_list_simple.append(f"{iface}: ⬇️ {rx_mb}MB ⬆️ {tx_mb}MB")
-                        
+
         metrics['network'] = "<br>".join(net_data) if net_data else "No active interface"
         metrics['network_status'] = " | ".join(net_list_simple) if net_list_simple else "Disconnected"
-    except: 
+    except Exception:
         metrics['network'] = "N/A"
         metrics['network_status'] = "N/A"
-    
+
     return metrics
+
 
 def update_firmware():
     files_to_remove = [
-        "/home/pi5/config.json", "/home/pi5/application/config.json",
-        "/home/pi5/application/transactions.json", "/home/pi5/application/config_payment.json",
-        "/home/pi5/application/background_settings.json", "/home/pi5/application/config_coin.json",
-        "config.json", "config_coin.json", "background_settings.json", "config_payment.json"
+        "/home/pi5/config.json",
+        CONFIG_SYSTEM_FILE,
+        TRANSACTIONS_FILE,
+        os.path.join(APP_SCRIPT_PATH, "config_payment.json"),
+        os.path.join(APP_SCRIPT_PATH, "background_settings.json"),
+        COIN_STATE_FILE,
     ]
-    for file_path in files_to_remove: subprocess.run(["rm", "-f", file_path], capture_output=True, text=True, check=False)
+    for file_path in files_to_remove:
+        subprocess.run(["rm", "-f", file_path], capture_output=True, text=True, check=False)
     base_url = "http://141.98.19.212/coin_machine_3_2/"
-    for local_name, remote_path in {"connect_advanced.sh": "connect_advanced.sh", "coin_dispenser.py": "coin_dispenser", "tm1637_display.py": "tm1637_display", "app.py": "app", "api.py": "api"}.items():
+    for local_name, remote_path in {
+        "connect_advanced.sh": "connect_advanced.sh",
+        "coin_dispenser.py": "coin_dispenser",
+        "tm1637_display.py": "tm1637_display",
+        "app.py": "app",
+        "api.py": "api",
+    }.items():
         res = read_url_content(f"{base_url}{remote_path}")
-        if res['content']: write_data_file(local_name, str(res['content'])) 
+        if res.get('content'):
+            write_data_file(local_name, str(res['content']))
     return {"status": "success"}
+
 
 def re_firmware():
     default_system = {
-        "app": {"version": APP_VERSION, "base_path": "/home/pi5/application", "admin_password": "789789", "auto_reboot": False},
+        "app": {"version": APP_VERSION, "base_path": APP_SCRIPT_PATH, "admin_password": "789789", "auto_reboot": False},
         "mqtt": {"broker": "141.98.19.212", "port": 1883},
         "hardware": {"biller_sensor_pin": 25, "coin_sensor_pin": 12, "gpio_relay": 26, "gpio_relay_revert": 21, "tm_clk": 2, "tm_dio": 3},
         "payment": {"api_base": "http://141.98.19.212:5560/api-pay", "api_key": "F8C04-06726831FD", "timeout_seconds": 120},
         "ui": {"background_color": [1, 1, 1, 1], "show_setting_button": True, "contact_title": "ติดต่อเจ้าหน้าที่", "contact_text": "@ไลน์แอด"},
-        "coin_per_baht_ratio": 10, "BILL_PULSE_TIMEOUT": 0.5, "RELAY_MAX_ACTIVE_TIME": 5,
+        "coin_per_baht_ratio": 10,
+        "BILL_PULSE_TIMEOUT": 0.5,
+        "RELAY_MAX_ACTIVE_TIME": 5,
         "SELECT_AMOUNT": [20, 40, 50, 60, 70, 80, 90, 100, 120, 130, 140, 150],
         "BILL_PULSE_MAPPING": {"2": 20, "5": 50, "10": 100, "50": 500, "100": 1000}
     }
-    with open(CONFIG_SYSTEM_FILE, 'w') as f: json.dump(default_system, f, indent=4)
-    
+    atomic_write_json(CONFIG_SYSTEM_FILE, default_system)
+
     default_coin_state = {
-        "datetime": str(datetime.now(bangkok_tz)).split('.')[0],
-        "status": True, "active": True, "error": 0,
-        "coin_stock": 0, "current_credit": 0.0,
-        "bill_pulse_count": 0, "coins_dispensed_count": 0
+        "datetime": datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S'),
+        "status": True,
+        "active": True,
+        "error": 0,
+        "coin_stock": 0,
+        "current_credit": 0.0,
+        "bill_pulse_count": 0,
+        "coins_dispensed_count": 0
     }
-    with open(COIN_STATE_FILE, 'w') as f: json.dump(default_coin_state, f, indent=4)
+    with cross_process_file_lock(COIN_LOCK_FILE):
+        atomic_write_json(COIN_STATE_FILE, default_coin_state)
+
+    publish_coin_machine_mqtt(
+        COIN_MACHINE_COMMAND_TOPIC,
+        {
+            "by": "Admin",
+            "type": "coin_stock",
+            "command": "coin_stock",
+            "action": "clear",
+            "val": 0,
+            "value": 0,
+            "message": "ตั้งค่าเหรียญหน้าตู้",
+        },
+    )
     return {"status": "success"}
 
+
 def read_coin_cfg():
-    if not os.path.exists(COIN_STATE_FILE): return {"status": "error"}
+    if not os.path.exists(COIN_STATE_FILE):
+        return {"status": "error", "coin_stock": 0}
     try:
-        with open(COIN_STATE_FILE, 'r') as f: return json.load(f)
-    except: return {"status": "error"}
+        with cross_process_file_lock(COIN_LOCK_FILE):
+            with open(COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception:
+        return {"status": "error", "coin_stock": 0}
+
+
+def update_coin_stock_atomic(action, amount):
+    """อัปเดตสต็อกเหรียญแบบ Atomic ภายใต้ File Lock (0o666) และซิงค์ MQTT ไปยังตู้และ Server ทันที"""
+    with cross_process_file_lock(COIN_LOCK_FILE):
+        coin_data = {
+            "datetime": datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S'),
+            "status": True,
+            "active": True,
+            "error": 0,
+            "coin_stock": 0,
+            "current_credit": 0.0,
+            "bill_pulse_count": 0,
+            "coins_dispensed_count": 0,
+        }
+        if os.path.exists(COIN_STATE_FILE):
+            try:
+                with open(COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and loaded.get("status") != "error":
+                    coin_data.update(loaded)
+            except Exception:
+                pass
+
+        current_stock = max(0, int(coin_data.get('coin_stock', 0)))
+        amt_int = max(0, int(amount))
+
+        if action == 'add':
+            new_stock = current_stock + amt_int
+        elif action == 'sub':
+            new_stock = max(0, current_stock - amt_int)
+        elif action == 'clear':
+            new_stock = 0
+        else:
+            new_stock = amt_int
+
+        coin_data['coin_stock'] = new_stock
+        coin_data['datetime'] = datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S')
+        atomic_write_json(COIN_STATE_FILE, coin_data)
+
+    publish_coin_machine_mqtt(
+        COIN_MACHINE_COMMAND_TOPIC,
+        {
+            "by": "Admin",
+            "type": "coin_stock",
+            "command": "coin_stock",
+            "action": action,
+            "val": amt_int,
+            "value": new_stock,
+            "message": "ตั้งค่าเหรียญหน้าตู้",
+        },
+    )
+    return new_stock
+
+
+def reset_sales_and_counters_atomic():
+    """ล้างประวัติการแลกเหรียญใน transactions.json และรีเซ็ตตัวนับสะสมโดยคง coin_stock เดิมไว้"""
+    with cross_process_file_lock(TXN_LOCK_FILE):
+        atomic_write_json(TRANSACTIONS_FILE, [])
+
+    with cross_process_file_lock(COIN_LOCK_FILE):
+        coin_data = {
+            "datetime": datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S'),
+            "status": True,
+            "active": True,
+            "error": 0,
+            "coin_stock": 0,
+            "current_credit": 0.0,
+            "bill_pulse_count": 0,
+            "coins_dispensed_count": 0,
+        }
+        if os.path.exists(COIN_STATE_FILE):
+            try:
+                with open(COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and loaded.get("status") != "error":
+                    coin_data.update(loaded)
+            except Exception:
+                pass
+
+        coin_data['error'] = 0
+        coin_data['current_credit'] = 0.0
+        coin_data['bill_pulse_count'] = 0
+        coin_data['coins_dispensed_count'] = 0
+        coin_data['datetime'] = datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S')
+        atomic_write_json(COIN_STATE_FILE, coin_data)
+
+    publish_coin_machine_mqtt(
+        COIN_MACHINE_COMMAND_TOPIC,
+        {"command": "reset", "by": "Admin"},
+    )
+    return int(coin_data.get('coin_stock', 0))
+
 
 def read_setting_file():
-    # แปลงโครงสร้าง config.json ให้เข้ากับหน้าเว็บเดิมของบอสชั่วคราว
-    if not os.path.exists(CONFIG_SYSTEM_FILE): return {"status": "error"}
+    if not os.path.exists(CONFIG_SYSTEM_FILE):
+        return {"status": "error"}
     try:
-        with open(CONFIG_SYSTEM_FILE, 'r') as f: 
+        with open(CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
             d = json.load(f)
             return {
-                "background_color": d.get("ui", {}).get("background_color", [1,1,1,1]),
+                "background_color": d.get("ui", {}).get("background_color", [1, 1, 1, 1]),
                 "show_setting_button": d.get("ui", {}).get("show_setting_button", True),
                 "auto_reboot": d.get("app", {}).get("auto_reboot", False),
                 "coin_per_baht_ratio": d.get("coin_per_baht_ratio", 10),
@@ -588,67 +860,103 @@ def read_setting_file():
                 "contact_text": d.get("ui", {}).get("contact_text", "@ไลน์แอด"),
                 "admin_password": d.get("app", {}).get("admin_password", "242424"),
                 "api_key": d.get("payment", {}).get("api_key", "F8C04-06726831FD"),
-                "username": str(get_raspberry_pi_serial_number())
+                "username": DEVICE_ID_RAW,
             }
-    except: return {"status": "error"}
+    except Exception:
+        return {"status": "error"}
+
 
 def read_config_file():
-    # หน้า /coin_settings จะได้ตั้งค่า System ทั้งหมดไปแสดงในเว็บ
-    if not os.path.exists(CONFIG_SYSTEM_FILE): return {"status": "error"}
+    if not os.path.exists(CONFIG_SYSTEM_FILE):
+        return {"status": "error"}
     try:
-        with open(CONFIG_SYSTEM_FILE, 'r') as f: return json.load(f)
-    except: return {"status": "error"}
+        with open(CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {"status": "error"}
+
 
 def write_config_file(data):
     try:
-        with open(CONFIG_SYSTEM_FILE, 'w') as f: json.dump(data, f, indent=4)
+        atomic_write_json(CONFIG_SYSTEM_FILE, data)
         return {"status": "success"}
-    except Exception as e: return {"status": "error", "message": str(e)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 
 def read_transactions_file_raw():
-    if not os.path.exists(TRANSACTIONS_FILE): return "ไม่พบไฟล์ transactions.json"
+    if not os.path.exists(TRANSACTIONS_FILE):
+        return "ไม่พบไฟล์ transactions.json"
     try:
-        with open(TRANSACTIONS_FILE, 'r', encoding='utf-8') as f:
-            content = f.read()
-            if not content: return "ไฟล์ว่างเปล่า"
-            try: return json.dumps(list(reversed(json.loads(content))), indent=4, ensure_ascii=False)
-            except: return content
-    except Exception as e: return f"Error: {str(e)}"
+        with cross_process_file_lock(TXN_LOCK_FILE):
+            with open(TRANSACTIONS_FILE, 'r', encoding='utf-8') as f:
+                content = f.read()
+        if not content:
+            return "ไฟล์ว่างเปล่า"
+        try:
+            return json.dumps(list(reversed(json.loads(content))), indent=4, ensure_ascii=False)
+        except Exception:
+            return content
+    except Exception as e:
+        return f"Error: {str(e)}"
+
 
 def read_url_content(url):
     try:
         response = requests.get(url, timeout=20)
-        response.raise_for_status() 
+        response.raise_for_status()
         return {"status": "success", "url": url, "content": response.text}
-    except Exception as e: return {"status": "error", "message": str(e)}
+    except Exception as e:
+        return {"status": "error", "url": url, "message": str(e)}
+
 
 def write_data_file(name, data):
     try:
-        with open(os.path.join("/home/pi5/application", name), 'w') as f: f.write(str(data))
+        target = os.path.join(APP_SCRIPT_PATH, os.path.basename(name))
+        with open(target, 'w', encoding='utf-8') as f:
+            f.write(str(data))
+        try:
+            os.chmod(target, 0o666)
+        except Exception:
+            pass
         return {"status": "success"}
-    except Exception as e: return {"status": "error", "message": str(e)}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 
 def start_app(app_path):
     try:
-        if not os.path.exists(app_path): return {"status": "error"}
-        subprocess.Popen("export DISPLAY=:0.0", shell=True, preexec_fn=os.setsid) 
-        subprocess.Popen(f"nohup python3 {app_path} > /home/pi5/application/app.log 2>&1 &", shell=True, preexec_fn=os.setsid) 
-        time.sleep(2) 
+        if os.path.isdir(app_path):
+            app_path = os.path.join(app_path, APP_SCRIPT_NAME)
+        if not os.path.exists(app_path):
+            return {"status": "error", "message": f"Not found: {app_path}"}
+        log_file = os.path.join(APP_SCRIPT_PATH, "app.log")
+        subprocess.Popen(
+            f"DISPLAY=:0.0 nohup python3 {app_path} > {log_file} 2>&1 &",
+            shell=True,
+            preexec_fn=os.setsid,
+        )
+        time.sleep(2)
         return {"status": "success" if check_app_status(APP_SCRIPT_NAME).get("status") == "running" else "failed"}
-    except Exception as e: return {"status": "error"}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
 
 
 # --- WiFi & Network Logics ---
 def scan_wifi_networks():
     try:
-        # ใช้ nmcli เพื่อดึงข้อมูล wifi รอบๆ (Rescan ก่อนหนึ่งรอบ)
         subprocess.run(['nmcli', 'device', 'wifi', 'rescan'], capture_output=True)
-        result = subprocess.run(['nmcli', '-t', '-f', 'SSID,SIGNAL,SECURITY,BARS,CHAN', 'device', 'wifi'], capture_output=True, text=True)
-        
+        result = subprocess.run(
+            ['nmcli', '-t', '-f', 'SSID,SIGNAL,SECURITY,BARS,CHAN', 'device', 'wifi'],
+            capture_output=True,
+            text=True,
+        )
+
         networks = []
         lines = result.stdout.strip().split('\n')
         for line in lines:
-            if not line: continue
+            if not line:
+                continue
             parts = line.split(':')
             if len(parts) >= 5:
                 ssid = ":".join(parts[:-4])
@@ -657,9 +965,9 @@ def scan_wifi_networks():
                     "signal": parts[-4],
                     "security": parts[-3],
                     "bars": parts[-2],
-                    "channel": parts[-1]
+                    "channel": parts[-1],
                 })
-        return sorted(networks, key=lambda x: int(x['signal']), reverse=True)
+        return sorted(networks, key=lambda x: int(x['signal']) if str(x['signal']).isdigit() else 0, reverse=True)
     except Exception as e:
         return {"error": str(e)}
 
@@ -667,27 +975,30 @@ def scan_wifi_networks():
 # ==========================================
 # UPDATE SYSTEM LOGIC
 # ==========================================
-
 def download_file(url, target_path, filename):
     try:
         if not os.path.exists(target_path):
             os.makedirs(target_path, exist_ok=True)
-        
+
         full_path = os.path.join(target_path, filename)
         response = requests.get(url, timeout=15)
         if response.status_code == 200:
             with open(full_path, 'wb') as f:
                 f.write(response.content)
-            # ถ้าเป็นไฟล์ .sh ให้สิทธิ์ Execute
             if filename.endswith('.sh'):
                 os.chmod(full_path, 0o755)
+            else:
+                try:
+                    os.chmod(full_path, 0o666)
+                except Exception:
+                    pass
             return True
     except Exception as e:
         print(f"Download Error ({filename}): {e}")
     return False
 
+
 def check_for_updates():
-    """ตรวจสอบเวอร์ชั่นและดำเนินการอัพเดท"""
     try:
         response = requests.get(UPDATE_API_URL, timeout=10)
         if response.status_code == 200:
@@ -695,17 +1006,15 @@ def check_for_updates():
             remote_version = update_data.get("version")
             files_to_update = update_data.get("data", [])
 
-            # ฟังก์ชันเปรียบเทียบเวอร์ชั่นง่ายๆ
             if remote_version and remote_version != APP_VERSION:
-                print(f"พบการอัปเดตใหม่:{APP_VERSION} -> {remote_version}")
-                
+                print(f"พบการอัปเดตใหม่: {APP_VERSION} -> {remote_version}")
+
                 success_count = 0
                 for item in files_to_update:
                     if download_file(item['url'], item['path'], item['file']):
                         success_count += 1
-                
+
                 if success_count > 0:
-                    # อัพเดทเสร็จแล้วสั่ง Reboot เพื่อเริ่มระบบใหม่
                     print("การอัปเดตเสร็จสมบูรณ์แล้ว กำลังรีบูต...")
                     os.system("sudo reboot")
                     return {"status": "success", "message": f"อัปเดตเป็น {remote_version}, กำลังรีบูต"}
@@ -716,10 +1025,13 @@ def check_for_updates():
     return {"status": "no_update", "message": "ไม่มีการอัปเดต"}
 
 
-
+# ==========================================
+# ROUTES
+# ==========================================
 @app.route('/')
 def start_appmain():
-    if not session.get('logged_in'): return LOGIN_HTML
+    if not session.get('logged_in'):
+        return LOGIN_HTML
     content = f"""
     <h1 class="page-title">Overview Dashboard</h1>
     
@@ -767,6 +1079,16 @@ def start_appmain():
     </div>
 
     <div class="grid-cards">
+        <a href="/sales" class="stat-card">
+            <div class="stat-icon">🌐</div>
+            <div class="stat-title">Sales Monitor</div>
+            <div class="stat-desc">ดูยอดเงินแลกสะสม เหรียญที่จ่าย และรีเซ็ตรอบ</div>
+        </a>
+        <a href="/coin_settings" class="stat-card">
+            <div class="stat-icon">🪙</div>
+            <div class="stat-title">Coin Configuration</div>
+            <div class="stat-desc">จัดการสต็อกเหรียญและตั้งค่าระบบ</div>
+        </a>
         <a href="/cmd" class="stat-card">
             <div class="stat-icon">⚡</div>
             <div class="stat-title">Command Center</div>
@@ -776,11 +1098,6 @@ def start_appmain():
             <div class="stat-icon">📶</div>
             <div class="stat-title">WiFi Scanner</div>
             <div class="stat-desc">สแกนหาสัญญาณ WiFi รอบๆ</div>
-        </a>
-        <a href="/coin_settings" class="stat-card">
-            <div class="stat-icon">🪙</div>
-            <div class="stat-title">Coin Configuration</div>
-            <div class="stat-desc">Setup pulses, amounts, timeouts</div>
         </a>
         <a href="/settings" class="stat-card">
             <div class="stat-icon">🎨</div>
@@ -811,9 +1128,7 @@ def start_appmain():
             }} catch(e) {{ alert('Update Failed'); }}
             finally {{ btn.disabled = false; btn.innerText = '🚀 Check Update'; }}
         }}
-    </script>
-    <script>
-        // 1. ดึงข้อมูลพื้นฐานของเครื่อง
+
         async function fetchMetrics() {{
             try {{
                 const res = await fetch('/api/metrics');
@@ -833,34 +1148,37 @@ def start_appmain():
                 document.getElementById('ajax-disk-desc').innerText = 'Free: ' + d.disk_free_gb + ' GB';
                 document.getElementById('ajax-disk-label').innerText = d.disk_percent + '%';
                 document.getElementById('ajax-disk-bar').style.width = d.disk_percent + '%';
-                
             }} catch (err) {{ console.log('Metrics update failed'); }}
         }}
 
-        // รันครั้งแรกทันทีที่เปิดหน้าเว็บ
         fetchMetrics();
     </script>
     """
     return get_page_template("Dashboard", content, "/")
 
+
 @app.route('/login', methods=['POST'])
 def login():
     data = request.json
-    if not data or 'password' not in data: return jsonify({"status": "error"}), 400
-    sys_pass = read_setting_file().get('admin_password','789789')
+    if not data or 'password' not in data:
+        return jsonify({"status": "error"}), 400
+    sys_pass = read_setting_file().get('admin_password', '789789')
     if data.get('password') == sys_pass:
         session['logged_in'] = True
         return jsonify({"status": "success"})
     return jsonify({"status": "error"}), 401
+
 
 @app.route('/logout')
 def logout():
     session.pop('logged_in', None)
     return redirect(url_for('start_appmain'))
 
+
 @app.route('/cmd', methods=['GET'])
 def cmd_form():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     content = """
     <h1 class="page-title">Command Center</h1>
     <div class="card">
@@ -940,11 +1258,6 @@ def cmd_form():
             const action = document.getElementById('action').value;
             let dataInput = document.getElementById('data_input').value.trim();
             
-            if (action === 'run_shell_command') {
-                triggerAction(action, null); // will handle differently below
-                // Update: Let's reuse the fetch logic manually for form specific cases
-            }
-            
             const consoleBox = document.getElementById('responseDisplay');
             consoleBox.innerHTML = 'Executing task...\\n';
             let payload = { action: action };
@@ -974,87 +1287,79 @@ def cmd_form():
     """
     return get_page_template("Commands", content, "/cmd")
 
+
 @app.route('/execute_form_command', methods=['POST'])
 def api_execute_form_command():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     command = request.json
-    if not command or 'action' not in command: return jsonify({"status": "error"}), 400
+    if not command or 'action' not in command:
+        return jsonify({"status": "error"}), 400
     response = process_command(command)
-    if command.get("action") == "stop_api_service": return "", 204 
+    if command.get("action") == "stop_api_service":
+        return "", 204
     return jsonify(response), (400 if response.get("status") == "error" else 200)
 
+
 @app.route('/status', methods=['GET'])
-def api_get_status(): return jsonify(get_status())
+def api_get_status():
+    return jsonify(get_status())
+
 
 @app.route('/config/read', methods=['GET'])
-def api_read_config(): return jsonify(read_config_file())
+def api_read_config():
+    return jsonify(read_config_file())
+
+
 @app.route('/config/write', methods=['POST'])
 def api_write_config():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     return jsonify(write_config_file(request.json))
 
+
 @app.route('/coin_config/read', methods=['GET'])
-def api_read_coin_config(): return jsonify(read_coin_cfg())
+def api_read_coin_config():
+    return jsonify(read_coin_cfg())
+
 
 @app.route('/coin_config/write_stock', methods=['POST'])
 def api_write_coin_stock():
-    # API สำหรับจัดการคณิตศาสตร์ของเหรียญ (ป้องกันการชนกันของข้อมูล)
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     try:
-        req_data = request.json
+        req_data = request.json or {}
         action = req_data.get('action', 'set')
-        amount = int(req_data.get('amount', 0))
-        
-        # 1. โหลดข้อมูลล่าสุด ณ เสี้ยววินาทีนั้น
-        coin_data = read_coin_cfg()
-        if not isinstance(coin_data, dict):
-            coin_data = {"coin_stock": 0}
-            
-        current_stock = int(coin_data.get('coin_stock', 0))
-        
-        # 2. คำนวณเพิ่ม/ลด จากฐานข้อมูลจริง
-        if action == 'add':
-            coin_data['coin_stock'] = current_stock + amount
-        elif action == 'sub':
-            coin_data['coin_stock'] = max(0, current_stock - amount) # ป้องกันเหรียญติดลบ
-        else: # 'set'
-            coin_data['coin_stock'] = amount
-            
-        # 3. เซฟกลับทันที
-        with open(COIN_STATE_FILE, 'w') as f:
-            json.dump(coin_data, f, indent=4)
-            
-        return jsonify({"status": "success", "new_stock": coin_data['coin_stock']})
+        amount = int(req_data.get('amount', 0) or 0)
+        new_stock = update_coin_stock_atomic(action, amount)
+        return jsonify({"status": "success", "new_stock": new_stock})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
 @app.route('/coin_config/write', methods=['POST'])
 def api_write_coin_config():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     try:
-        req_data = request.json
-        with open(COIN_STATE_FILE, 'r') as f:
-            coin_data = json.load(f)
-            
-        # อัปเดตเฉพาะค่า coin_stock โดยคงค่าสถานะอื่นๆ (เช่น error, ยอดเงิน) ไว้เหมือนเดิม
-        coin_data['coin_stock'] = int(req_data.get('coin_stock', coin_data.get('coin_stock', 0)))
-        
-        with open(COIN_STATE_FILE, 'w') as f:
-            json.dump(coin_data, f, indent=4)
-        return jsonify({"status": "success"})
+        req_data = request.json or {}
+        current = read_coin_cfg()
+        fallback_stock = current.get('coin_stock', 0) if isinstance(current, dict) else 0
+        target_stock = int(req_data.get('coin_stock', fallback_stock))
+        new_stock = update_coin_stock_atomic('set', target_stock)
+        return jsonify({"status": "success", "new_stock": new_stock})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+
 @app.route('/coin_settings', methods=['GET'])
 def coin_settings_form():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
-    
-    # 1. โหลด config หลัก (ระบบ)
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+
     config_data = read_config_file()
     safe_config = html.escape(json.dumps(config_data), quote=True)
-    
-    # 2. โหลด config เหรียญ (เพื่อดึงจำนวนสต็อกล่าสุด)
+
     coin_state = read_coin_cfg()
     current_stock = coin_state.get('coin_stock', 0) if isinstance(coin_state, dict) else 0
 
@@ -1062,18 +1367,19 @@ def coin_settings_form():
     <h1 class="page-title">Coin Configuration</h1>
     
     <div class="card" style="border-left: 4px solid var(--warning);">
-        <div class="card-header" style="color: var(--warning);">🪙 จัดการสต็อกเหรียญ (Coin Stock)</div>
+        <div class="card-header" style="color: var(--warning);">🪙 จัดการสต็อกเหรียญ (Coin Stock — ซิงค์หน้าตู้และ Server อัตโนมัติ)</div>
         <div style="display: flex; align-items: center; gap: 20px; flex-wrap: wrap;">
-            <div style="background: #f8fafc; padding: 10px 20px; border-radius: 8px; border: 1px solid #e2e8f0; text-align: center; min-width: 120px;">
+            <div style="background: #f8fafc; padding: 10px 20px; border-radius: 8px; border: 1px solid #e2e8f0; text-align: center; min-width: 130px;">
                 <div style="font-size: 0.8rem; color: var(--text-muted); font-weight: bold;">เหรียญในเครื่อง</div>
                 <div id="display_stock" style="font-size: 2.2rem; font-weight: bold; color: var(--primary);">{current_stock}</div>
             </div>
             
             <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                <input type="number" inputmode="numeric" pattern="[0-9]*" placeholder="จำนวนเหรียญ" id="coin_amount_input" value="" min="1" style="width: 130px; font-size: 1.2rem; text-align: center; font-weight: bold;">
+                <input type="number" inputmode="numeric" pattern="[0-9]*" placeholder="จำนวนเหรียญ" id="coin_amount_input" value="" min="0" style="width: 140px; font-size: 1.2rem; text-align: center; font-weight: bold;">
                 <button onclick="updateStock('add')" class="btn" style="background-color: var(--success); color: white;">+ เพิ่มเหรียญ</button>
-                <button onclick="updateStock('sub')" class="btn" style="background-color: var(--danger); color: white;">- ลดเหรียญ</button>
+                <button onclick="updateStock('sub')" class="btn" style="background-color: var(--warning); color: white;">- ลดเหรียญ</button>
                 <button onclick="updateStock('set')" class="btn" style="background-color: var(--secondary); color: white;">= ตั้งค่าตายตัว</button>
+                <button onclick="clearStockZero()" class="btn btn-danger">🗑️ เคลียร์เป็น 0</button>
             </div>
         </div>
     </div>
@@ -1088,10 +1394,10 @@ def coin_settings_form():
     </div>
 
     <script>
-        // --- 1. จัดการคณิตศาสตร์สต็อกเหรียญ ---
         async function updateStock(action) {{
-            const amount = document.getElementById('coin_amount_input').value;
-            if (!amount || amount <= 0) {{
+            const rawVal = document.getElementById('coin_amount_input').value;
+            const parsed = parseInt(rawVal);
+            if (isNaN(parsed) || (action !== 'set' && parsed <= 0) || (action === 'set' && parsed < 0)) {{
                 showToast('กรุณาระบุจำนวนเหรียญที่ถูกต้อง', 'error');
                 return;
             }}
@@ -1100,25 +1406,39 @@ def coin_settings_form():
                 const res = await fetch('/coin_config/write_stock', {{
                     method: 'POST',
                     headers: {{ 'Content-Type': 'application/json' }},
-                    body: JSON.stringify({{ action: action, amount: parseInt(amount) }})
+                    body: JSON.stringify({{ action: action, amount: parsed }})
                 }});
                 const data = await res.json();
                 
                 if (data.status === 'success') {{
                     document.getElementById('display_stock').innerText = data.new_stock;
                     let actionText = action === 'add' ? 'เพิ่ม' : action === 'sub' ? 'ลด' : 'ตั้งค่า';
-                    showToast(`${{actionText}}สต็อกสำเร็จ! (ยอดล่าสุด: ${{data.new_stock}})`, 'success');
+                    showToast(`${{actionText}}สต็อกสำเร็จ! (ซิงค์ยอดล่าสุด: ${{data.new_stock}} เหรียญ)`, 'success');
                     document.getElementById('coin_amount_input').value = '';
                 }} else throw new Error(data.message || 'เกิดข้อผิดพลาดในการบันทึก');
             }} catch(err) {{ showToast(err.message, 'error'); }}
         }}
 
-        // --- 2. จัดการฟอร์มตั้งค่า Config.json ---
+        async function clearStockZero() {{
+            if (!confirm('ยืนยันการเคลียร์สต็อกเหรียญในตู้เป็น 0 หรือไม่?')) return;
+            try {{
+                const res = await fetch('/coin_config/write_stock', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ action: 'clear', amount: 0 }})
+                }});
+                const data = await res.json();
+                if (data.status === 'success') {{
+                    document.getElementById('display_stock').innerText = 0;
+                    showToast('เคลียร์สต็อกเหรียญเป็น 0 และซิงค์แล้ว', 'success');
+                }} else throw new Error(data.message || 'เกิดข้อผิดพลาด');
+            }} catch(err) {{ showToast(err.message, 'error'); }}
+        }}
+
         const confStr = document.getElementById('config-data').dataset.config;
         const txt = document.createElement('textarea'); txt.innerHTML = confStr;
         const oConfig = JSON.parse(txt.value);
 
-        // ⭐️ ฟังก์ชันสร้างช่องกรอกราคา (SELECT_AMOUNT) บรรทัดใหม่ ⭐️
         function addAmountRow() {{
             const container = document.getElementById('amount-container');
             const div = document.createElement('div');
@@ -1138,7 +1458,6 @@ def coin_settings_form():
                 const v = oConfig[k], type = typeof v;
                 let html = `<label style="font-weight:600; color:var(--text-main);">${{k}}</label>`;
                 
-                // ⭐️ พิเศษเฉพาะ SELECT_AMOUNT ให้แสดงเป็นรายการกดเพิ่มลดได้ ⭐️
                 if (k === 'SELECT_AMOUNT') {{
                     html += `<div id="amount-container" style="background: #f1f5f9; padding: 15px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 10px;">`;
                     if (Array.isArray(v)) {{
@@ -1170,14 +1489,12 @@ def coin_settings_form():
             const payload = {{}};
             try {{
                 for (const k in oConfig) {{
-                    // ⭐️ รวบรวมข้อมูลราคา (SELECT_AMOUNT) กลับไปเป็น Array ⭐️
                     if (k === 'SELECT_AMOUNT') {{
                         const newAmounts = [];
                         document.querySelectorAll('.amount-row').forEach(row => {{
                             const val = row.querySelector('.amount-val').value;
                             if (val !== "") newAmounts.push(parseInt(val));
                         }});
-                        // เรียงลำดับจากน้อยไปมาก และตัดเลขที่ซ้ำกันทิ้ง
                         payload[k] = [...new Set(newAmounts)].sort((a, b) => a - b);
                         continue;
                     }}
@@ -1200,12 +1517,14 @@ def coin_settings_form():
     """
     return get_page_template("Coin Config", content, "/coin_settings")
 
+
 @app.route('/settings', methods=['GET'])
 def settings_form():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     s = read_setting_file()
     bg = s.get('background_color', [1, 1, 1, 1])
-    hex_color = f"#{int(bg[0]*255):02x}{int(bg[1]*255):02x}{int(bg[2]*255):02x}"
+    hex_color = f"#{int(bg[0] * 255):02x}{int(bg[1] * 255):02x}{int(bg[2] * 255):02x}"
 
     content = f"""
     <h1 class="page-title">API & Interface Settings</h1>
@@ -1236,16 +1555,16 @@ def settings_form():
             </div>
 
             <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 1.5rem;">
-                <div class="form-group"><label>Contact Title</label><input type="text" id="c_title" value="{s.get('contact_title', 'ติดต่อเจ้าหน้าที่')}"></div>
-                <div class="form-group"><label>Contact Information</label><input type="text" id="c_info" value="{s.get('contact_text', '@ไลน์แอด')}"></div>
+                <div class="form-group"><label>Contact Title</label><input type="text" id="c_title" value="{html.escape(str(s.get('contact_title', 'ติดต่อเจ้าหน้าที่')), quote=True)}"></div>
+                <div class="form-group"><label>Contact Information</label><input type="text" id="c_info" value="{html.escape(str(s.get('contact_text', '@ไลน์แอด')), quote=True)}"></div>
             </div>
 
             <div style="display:grid; grid-template-columns: 1fr 1fr; gap: 1.5rem;">
-                <div class="form-group"><label>Admin Password</label><input type="text" id="pwd" value="{s.get('admin_password', '789789')}"></div>
-                <div class="form-group"><label>Payment API Key</label><input type="text" id="apikey" value="{s.get('api_key', 'F8C04-06726831FD')}"></div>
+                <div class="form-group"><label>Admin Password</label><input type="text" id="pwd" value="{html.escape(str(s.get('admin_password', '789789')), quote=True)}"></div>
+                <div class="form-group"><label>Payment API Key</label><input type="text" id="apikey" value="{html.escape(str(s.get('api_key', 'F8C04-06726831FD')), quote=True)}"></div>
             </div>
             
-            <div class="form-group"><label>System Serial (Read Only)</label><input type="text" value="{s.get('username', str(get_raspberry_pi_serial_number()))}" disabled></div>
+            <div class="form-group"><label>System Serial (Read Only)</label><input type="text" value="{html.escape(str(s.get('username', DEVICE_ID_RAW)), quote=True)}" disabled></div>
             
             <button type="submit" class="btn btn-primary btn-block" style="margin-top: 1rem;">Save All Settings</button>
         </form>
@@ -1271,7 +1590,7 @@ def settings_form():
                     contact_text: document.getElementById('c_info').value,
                     admin_password: document.getElementById('pwd').value,
                     api_key: document.getElementById('apikey').value,
-                    username: "{s.get('username', str(get_raspberry_pi_serial_number()))}"
+                    username: "{html.escape(str(s.get('username', DEVICE_ID_RAW)), quote=True)}"
                 }};
                 const res = await fetch('/bg_settings/write', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify(payload) }});
                 if ((await res.json()).status === 'success') showToast('Settings Updated Successfully!');
@@ -1282,42 +1601,49 @@ def settings_form():
     """
     return get_page_template("API Settings", content, "/settings")
 
+
 @app.route('/bg_settings/write', methods=['POST'])
 def api_write_bg_settings():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     try:
-        req_data = request.json
-        with open(CONFIG_SYSTEM_FILE, 'r') as f: sys_data = json.load(f)
-        
-        # คืนค่ากลับเข้าโครงสร้าง Object
-        if "ui" not in sys_data: sys_data["ui"] = {}
+        req_data = request.json or {}
+        with open(CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
+            sys_data = json.load(f)
+
+        if "ui" not in sys_data:
+            sys_data["ui"] = {}
         sys_data["ui"]["background_color"] = req_data.get("background_color", sys_data["ui"].get("background_color"))
         sys_data["ui"]["show_setting_button"] = req_data.get("show_setting_button", sys_data["ui"].get("show_setting_button"))
         sys_data["ui"]["contact_title"] = req_data.get("contact_title", sys_data["ui"].get("contact_title"))
         sys_data["ui"]["contact_text"] = req_data.get("contact_text", sys_data["ui"].get("contact_text"))
-        
-        if "app" not in sys_data: sys_data["app"] = {}
+
+        if "app" not in sys_data:
+            sys_data["app"] = {}
         sys_data["app"]["auto_reboot"] = req_data.get("auto_reboot", sys_data["app"].get("auto_reboot"))
         sys_data["app"]["admin_password"] = req_data.get("admin_password", sys_data["app"].get("admin_password"))
-        
-        if "payment" not in sys_data: sys_data["payment"] = {}
+
+        if "payment" not in sys_data:
+            sys_data["payment"] = {}
         sys_data["payment"]["timeout_seconds"] = req_data.get("payment_timeout_seconds", sys_data["payment"].get("timeout_seconds"))
         sys_data["payment"]["api_key"] = req_data.get("api_key", sys_data["payment"].get("api_key"))
-        
+
         sys_data["coin_per_baht_ratio"] = req_data.get("coin_per_baht_ratio", sys_data.get("coin_per_baht_ratio", 10))
-        
-        with open(CONFIG_SYSTEM_FILE, 'w') as f: json.dump(sys_data, f, indent=4)
+
+        atomic_write_json(CONFIG_SYSTEM_FILE, sys_data)
         return jsonify({"status": "success"})
-    except Exception as e: return jsonify({"status": "error", "message": str(e)}), 500
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
 
 
 @app.route('/history', methods=['GET'])
 def history_page():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     content = f"""
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 1.5rem;">
         <h1 class="page-title" style="margin:0;">System Logs</h1>
-        <a href="/reset_history" class="btn btn-danger">🗑️ Clear Logs</a>
+        <a href="/reset_history" onclick="return confirm('ยืนยันการล้างไฟล์ประวัติ transactions.json หรือไม่?')" class="btn btn-danger">🗑️ Clear Logs</a>
     </div>
     <div class="card" style="padding: 0;">
         <div class="console-box" style="margin:0; border:none; border-radius: 12px;">{html.escape(read_transactions_file_raw())}</div>
@@ -1325,72 +1651,130 @@ def history_page():
     """
     return get_page_template("History", content, "/history")
 
-@app.route('/reset_history', methods=['POST','GET'])
+
+@app.route('/reset_history', methods=['POST', 'GET'])
 def api_reset_history():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
-    with open(TRANSACTIONS_FILE, 'w') as f: json.dump([], f, indent=4)
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+    reset_sales_and_counters_atomic()
     return redirect(url_for('history_page'))
 
-@app.route('/app/start', methods=['POST','GET'])
-def api_start_app(): return jsonify(start_app(request.json.get("app_path", APP_SCRIPT_PATH) if request.json else APP_SCRIPT_PATH))
+
+@app.route('/reset_sales_counter', methods=['POST'])
+def api_reset_sales_counter():
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
+    try:
+        remaining_stock = reset_sales_and_counters_atomic()
+        return jsonify({"status": "success", "coin_stock": remaining_stock})
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route('/app/start', methods=['POST', 'GET'])
+def api_start_app():
+    target = request.json.get("app_path", APP_SCRIPT_PATH) if request.is_json and request.json else APP_SCRIPT_PATH
+    return jsonify(start_app(target))
+
+
 @app.route('/app/status', methods=['GET'])
-def api_check_app_status(): return jsonify(check_app_status(request.args.get("app_name", APP_SCRIPT_NAME)))
+def api_check_app_status():
+    return jsonify(check_app_status(request.args.get("app_name", APP_SCRIPT_NAME)))
+
+
 @app.route('/app/stop', methods=['POST'])
 def api_stop_app():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
-    return jsonify(stop_app_service(request.json.get("app_name", APP_SCRIPT_NAME) if request.json else APP_SCRIPT_NAME))
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
+    target = request.json.get("app_name", APP_SCRIPT_NAME) if request.is_json and request.json else APP_SCRIPT_NAME
+    return jsonify(stop_app_service(target))
+
+
 @app.route('/command/shell', methods=['POST'])
 def api_run_shell_command():
-    if not session.get('logged_in') or not request.json or not request.json.get("cmd"): return jsonify({"status": "error"}), 400
+    if not session.get('logged_in') or not request.json or not request.json.get("cmd"):
+        return jsonify({"status": "error"}), 400
     return jsonify(run_shell_command(request.json.get("cmd")))
-@app.route('/firmware/update', methods=['POST','GET'])
+
+
+@app.route('/firmware/update', methods=['POST', 'GET'])
 def api_update_firmware():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     update_firmware()
     return redirect(url_for('cmd_form'))
+
+
 @app.route('/firmware/reset', methods=['GET'])
 def api_reset_firmware():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     re_firmware()
     return redirect(url_for('cmd_form'))
-@app.route('/reboot', methods=['POST','GET'])
+
+
+@app.route('/ngrok', methods=['GET'])
+def api_ngrok():
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+    subprocess.Popen(['ngrok', 'http', '5000'])
+    return redirect(url_for('cmd_form'))
+
+
+@app.route('/reboot', methods=['POST', 'GET'])
 def api_reboot():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
-    os.system("sudo reboot") 
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+    os.system("sudo reboot")
     return redirect(url_for('cmd_form'))
-@app.route('/shutdown', methods=['POST','GET'])
+
+
+@app.route('/shutdown', methods=['POST', 'GET'])
 def api_shutdown():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
-    os.system("sudo shutdown") 
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+    os.system("sudo shutdown")
     return redirect(url_for('cmd_form'))
-@app.route('/device/signin', methods=['POST','GET'])
+
+
+@app.route('/device/signin', methods=['POST', 'GET'])
 def api_signin():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
-    os.system("/home/pi5/application/connect_advanced.sh")
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+    os.system(os.path.join(APP_SCRIPT_PATH, "connect_advanced.sh"))
     return jsonify(read_config_file())
-@app.route('/device/signout', methods=['POST','GET'])
+
+
+@app.route('/device/signout', methods=['POST', 'GET'])
 def api_signout():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     os.system("rpi-connect signout")
     return jsonify({"status": "success"})
+
+
 @app.route('/url/read', methods=['GET'])
 def api_read_url():
-    if not session.get('logged_in') or not request.args.get("url"): return jsonify({"status": "error"}), 400
+    if not session.get('logged_in') or not request.args.get("url"):
+        return jsonify({"status": "error"}), 400
     res = read_url_content(request.args.get("url"))
-    if res['status'] == 'success' and request.args.get("name") and res['content']: write_data_file(request.args.get("name"), res['content'])
+    if res['status'] == 'success' and request.args.get("name") and res.get('content'):
+        write_data_file(request.args.get("name"), res['content'])
     return jsonify(res)
+
 
 # --- WiFi Scanner Page ---
 @app.route('/wifi')
 def wifi_page():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
     content = """
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 1.5rem;">
         <h1 class="page-title" style="margin:0;">WiFi Scanner</h1>
         <button onclick="scanWifi()" id="wifiBtn" class="btn btn-primary">🔄 Scan WiFi</button>
     </div>
     
-    <div class="" style="padding:0;">
+    <div style="padding:0;">
         <div id="wifiListContainer">
             <div style="padding:2rem; text-align:center; color:var(--text-muted);">กดปุ่มเพื่อเริ่มสแกนสัญญาณ WiFi</div>
         </div>
@@ -1411,12 +1795,12 @@ def wifi_page():
                     let html = '';
                     data.networks.forEach(net => {
                         html += `
-                        <div class="card wifi-item">
-                            <div class="wifi-info">
-                                <span class="wifi-name">${net.ssid}</span>
-                                <span class="wifi-meta">Security: ${net.security} | Channel: ${net.channel}</span>
+                        <div class="card" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
+                            <div>
+                                <div style="font-weight:600; font-size:1.05rem;">${net.ssid}</div>
+                                <div style="font-size:0.85rem; color:var(--text-muted);">Security: ${net.security} | Channel: ${net.channel}</div>
                             </div>
-                            <div class="wifi-signal">${net.signal}% ${net.bars}</div>
+                            <div style="font-weight:700; color:var(--success);">${net.signal}% ${net.bars}</div>
                         </div>`;
                     });
                     container.innerHTML = html || '<div style="padding:2rem; text-align:center;">No WiFi Found</div>';
@@ -1435,82 +1819,219 @@ def wifi_page():
     """
     return get_page_template("WiFi Scanner", content, "/wifi")
 
+
 @app.route('/api/wifi/scan')
 def api_wifi_scan():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     networks = scan_wifi_networks()
     if isinstance(networks, dict) and "error" in networks:
         return jsonify({"status": "error", "message": networks["error"]})
     return jsonify({"status": "success", "networks": networks})
 
+
 @app.route('/api/system/update_check')
 def api_update_check():
-    if not session.get('logged_in'): return jsonify({"status": "error"}), 401
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
     result = check_for_updates()
     return jsonify(result)
+
 
 @app.route('/api/metrics')
 def api_metrics():
     return jsonify(get_system_metrics())
 
-def read_parsed_transactions():
-    if not os.path.exists(TRANSACTIONS_FILE): return []
+
+def read_raw_transactions_chronological():
+    if not os.path.exists(TRANSACTIONS_FILE):
+        return []
     try:
-        with open(TRANSACTIONS_FILE, 'r', encoding='utf-8') as f:
-            content = f.read()
-            if not content: return []
-            return list(reversed(json.loads(content)))
-    except: return []
+        with cross_process_file_lock(TXN_LOCK_FILE):
+            with open(TRANSACTIONS_FILE, 'r', encoding='utf-8') as f:
+                content = f.read()
+        if not content:
+            return []
+        loaded = json.loads(content)
+        return loaded if isinstance(loaded, list) else []
+    except Exception:
+        return []
+
+
+def summarize_sales_transactions(raw_logs):
+    """คำนวณยอดขายและจำนวนเหรียญที่จ่ายออกจริงให้ตรงกับหน้าประวัติของ app.py 100%"""
+    qr_entries_by_ref = {}
+    for entry in raw_logs:
+        if isinstance(entry, dict) and entry.get('type') == 'qr_payment':
+            ref = str(entry.get('refId') or entry.get('transaction_id') or '').strip()
+            if ref and ref not in ('Payment', 'Biller', 'Admin', 'Workplace'):
+                qr_entries_by_ref[ref] = entry
+
+    merged_logs = []
+    for entry in raw_logs:
+        if not isinstance(entry, dict):
+            continue
+        txn_type = str(entry.get('type', '')).strip()
+        comment_ref = str(entry.get('comment', '')).strip()
+        try:
+            raw_amt = float(entry.get('amount', 0) or 0)
+        except (TypeError, ValueError):
+            raw_amt = 0.0
+
+        if txn_type == 'dispense' and raw_amt == 0 and comment_ref and comment_ref in qr_entries_by_ref:
+            target_qr = qr_entries_by_ref[comment_ref]
+            if 'coins_dispensed' not in target_qr:
+                target_qr['_legacy_dispensed'] = entry.get('coins_dispensed', entry.get('coins', 0))
+                target_qr['_legacy_status'] = entry.get('status', target_qr.get('status', 'success'))
+            continue
+
+        merged_logs.append(entry)
+
+    total_baht = 0.0
+    cash_baht = 0.0
+    qr_baht = 0.0
+    total_coins_dispensed = 0
+    customer_coins = 0
+    admin_coins = 0
+    shortage_coins = 0
+    rows_html = []
+
+    for item in reversed(merged_logs):
+        dt = html.escape(str(item.get('timestamp') or item.get('datetime') or 'N/A').replace('T', ' ')[:19])
+        txn_type = str(item.get('type', 'dispense')).strip()
+        source = str(item.get('source', '')).strip().lower()
+        comment = str(item.get('comment', '')).strip()
+        error_msg = str(item.get('error_msg', '')).strip()
+        status = str(item.get('status', item.get('_legacy_status', 'success'))).strip().lower()
+        msg = html.escape(str(item.get('message', '-')))
+
+        try:
+            amt = float(item.get('amount', item.get('credit', item.get('insert_money', 0))) or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+
+        if '_legacy_dispensed' in item:
+            raw_coins = item.get('_legacy_dispensed', 0)
+        elif 'coins_dispensed' in item:
+            raw_coins = item.get('coins_dispensed', 0)
+        elif 'coins_dispensed_actual' in item:
+            raw_coins = item.get('coins_dispensed_actual', 0)
+        else:
+            raw_coins = item.get('coins', item.get('dispense', 0))
+
+        try:
+            cns = max(0, int(float(raw_coins or 0)))
+        except (TypeError, ValueError):
+            cns = 0
+
+        try:
+            target_cns = max(0, int(float(item.get('coins_target', cns) or 0)))
+        except (TypeError, ValueError):
+            target_cns = cns
+
+        is_over = (error_msg == 'over_dispense') or (source == 'over_dispense')
+        is_glitch = (txn_type == 'biller_error') or (error_msg == 'invalid_bill_pulses')
+        is_admin = (source in ('admin', 'workplace')) or (comment in ('Admin', 'Workplace'))
+        is_qr = (txn_type == 'qr_payment') or (source == 'qr_payment')
+
+        total_coins_dispensed += cns
+        if is_admin:
+            admin_coins += cns
+        else:
+            customer_coins += cns
+            if not is_over and not is_glitch and amt > 0:
+                total_baht += amt
+                if is_qr:
+                    qr_baht += amt
+                else:
+                    cash_baht += amt
+
+        if status != 'success' and not is_over and not is_glitch and target_cns > cns:
+            shortage_coins += (target_cns - cns)
+
+        if is_over or is_glitch or status != 'success':
+            badge_cls = "badge-error"
+            badge_lbl = "เหรียญเกิน" if is_over else ("พัลส์ผิดพลาด" if is_glitch else ("สแกน QR (ไม่ครบ)" if is_qr else "เงินสด (ไม่ครบ)"))
+        elif is_admin:
+            badge_cls = "badge-admin"
+            badge_lbl = "แอดมินสั่งจ่าย"
+        elif is_qr:
+            badge_cls = "badge-qr"
+            badge_lbl = "สแกน QR"
+        else:
+            badge_cls = "badge-cash"
+            badge_lbl = "เงินสด"
+
+        amt_cell = f"{amt:,.2f} ฿" if not is_admin else f"{amt:,.2f} ฿ (ไม่นับยอดขาย)"
+        coin_cell = f"{cns:,}/{target_cns:,} เหรียญ" if (status != 'success' and target_cns > 0 and not is_over and not is_glitch) else f"{cns:,} เหรียญ"
+
+        rows_html.append(f"""
+        <tr>
+            <td style="padding: 12px; border-bottom: 1px solid var(--border); white-space: nowrap;">{dt}</td>
+            <td style="padding: 12px; border-bottom: 1px solid var(--border);">
+                <span class="badge {badge_cls}">{badge_lbl}</span>
+                <div style="font-size: 0.82rem; color: var(--text-muted); margin-top: 4px;">{msg}</div>
+            </td>
+            <td style="padding: 12px; border-bottom: 1px solid var(--border); color: var(--success); font-weight: bold;">{amt_cell}</td>
+            <td style="padding: 12px; border-bottom: 1px solid var(--border); color: var(--primary); font-weight: bold;">{coin_cell}</td>
+        </tr>
+        """)
+
+    return {
+        "total_baht": total_baht,
+        "cash_baht": cash_baht,
+        "qr_baht": qr_baht,
+        "total_coins": total_coins_dispensed,
+        "customer_coins": customer_coins,
+        "admin_coins": admin_coins,
+        "shortage_coins": shortage_coins,
+        "rows_html": "".join(rows_html),
+    }
+
 
 @app.route('/sales', methods=['GET'])
 def sales_pagez():
-    if not session.get('logged_in'): return redirect(url_for('logout'))
-    
-    # 1. ดึงยอดสะสมรวมจากเครื่อง (Grand Total)
+    if not session.get('logged_in'):
+        return redirect(url_for('logout'))
+
     coin_state = read_coin_cfg()
-    total_coins_dispensed = 0
-    total_bill_pulse = coin_state.get('bill_pulse_count', 0) if isinstance(coin_state, dict) else 0
-    
-    # 2. ดึงประวัติรายการล่าสุดมาคำนวณเงินและสร้างตาราง
-    transactions = read_parsed_transactions()
-    total_income_from_log = 0
-    table_rows = ""
-    
-    for t in transactions:
-        if not isinstance(t, dict): continue
-        
-        # ดักจับ Key ยอดฮิต เผื่อการเก็บ Log ของบอสมีการเปลี่ยนชื่อ Key
-        dt = t.get('datetime', t.get('timestamp', 'N/A'))
-        msg = t.get('message', '-')
-        status = t.get('status', '-')
-        amt = float(t.get('amount', t.get('credit', t.get('insert_money', 0))))
-        cns = int(t.get('coins', t.get('dispense', t.get('coins_dispensed', 0))))
-        total_coins_dispensed +=cns
-        total_income_from_log += amt
-        
-        table_rows += f"""
-        <tr>
-            <td style="padding: 12px; border-bottom: 1px solid var(--border);">{dt}</td>
-            <td style="padding: 12px; border-bottom: 1px solid var(--border);">{status}<br>{msg}</td>
-            <td style="padding: 12px; border-bottom: 1px solid var(--border); color: var(--success); font-weight: bold;">+ {amt:,.2f} ฿</td>
-            <td style="padding: 12px; border-bottom: 1px solid var(--border); color: var(--primary); font-weight: bold;">{cns} เหรียญ</td>
-        </tr>
-        """
-        
-    if not table_rows:
-        table_rows = "<tr><td colspan='3' style='padding: 20px; text-align: center; color: var(--text-muted);'>ไม่มีข้อมูลการทำรายการในรอบนี้</td></tr>"
+    current_stock = int(coin_state.get('coin_stock', 0)) if isinstance(coin_state, dict) else 0
+    sys_cfg = read_config_file()
+    ratio = int(sys_cfg.get('coin_per_baht_ratio', 10)) if isinstance(sys_cfg, dict) else 10
+
+    summary = summarize_sales_transactions(read_raw_transactions_chronological())
+    table_rows = summary["rows_html"] or (
+        "<tr><td colspan='4' style='padding: 24px; text-align: center; color: var(--text-muted);'>"
+        "ยังไม่มีข้อมูลการแลกเหรียญในรอบนี้</td></tr>"
+    )
+
+    coin_sub = (
+        f"ลูกค้า {summary['customer_coins']:,} เหรียญ | แอดมิน {summary['admin_coins']:,} เหรียญ"
+        if summary["admin_coins"] > 0
+        else (f"ค้างจ่ายสะสม {summary['shortage_coins']:,} เหรียญ" if summary["shortage_coins"] > 0 else "นับตามเหรียญที่จ่ายออกจริง")
+    )
 
     content = f"""
-    <h1 class="page-title">ยอดขายและยอดแลกเหรียญ</h1>
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom: 1.5rem;">
+        <h1 class="page-title" style="margin:0;">ยอดขายและภาพรวมการแลกเหรียญ</h1>
+        <button onclick="resetSalesRound()" class="btn btn-danger">🔄 รีเซ็ตยอดขายสะสม (คงสต็อกเหรียญ)</button>
+    </div>
     
-    <div class="grid-cards" style="margin-bottom: 2rem;">
-        <div class="card" style="padding: 1.5rem; text-align: center; border-left: 4px solid var(--success);">
-            <div style="font-size: 0.85rem; color: var(--text-muted); font-weight: bold; text-transform: uppercase; margin-bottom: 0.5rem;">ยอดเงินเข้าจาก Log ล่าสุด</div>
-            <div style="font-size: 2.5rem; font-weight: bold; color: var(--success);">{total_income_from_log:,.2f} ฿</div>
+    <div class="grid-cards" style="grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-bottom: 2rem;">
+        <div class="card" style="padding: 1.5rem; margin-bottom: 0; border-left: 4px solid var(--success);">
+            <div style="font-size: 0.85rem; color: var(--text-muted); font-weight: bold; text-transform: uppercase; margin-bottom: 0.5rem;">ยอดเงินแลกสะสมทั้งหมด</div>
+            <div style="font-size: 2.3rem; font-weight: bold; color: var(--success);">{summary['total_baht']:,.2f} ฿</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 6px;">เงินสด {summary['cash_baht']:,.2f} ฿ | สแกน QR {summary['qr_baht']:,.2f} ฿</div>
         </div>
-        <div class="card" style="padding: 1.5rem; text-align: center; border-left: 4px solid var(--primary);">
-            <div style="font-size: 0.85rem; color: var(--text-muted); font-weight: bold; text-transform: uppercase; margin-bottom: 0.5rem;">เหรียญที่จ่ายออกสะสม (Grand Total)</div>
-            <div style="font-size: 2.5rem; font-weight: bold; color: var(--primary);">{total_coins_dispensed} เหรียญ</div>
+        <div class="card" style="padding: 1.5rem; margin-bottom: 0; border-left: 4px solid var(--primary);">
+            <div style="font-size: 0.85rem; color: var(--text-muted); font-weight: bold; text-transform: uppercase; margin-bottom: 0.5rem;">เหรียญที่จ่ายออกทั้งหมด</div>
+            <div style="font-size: 2.3rem; font-weight: bold; color: var(--primary);">{summary['total_coins']:,} เหรียญ</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 6px;">{coin_sub}</div>
+        </div>
+        <div class="card" style="padding: 1.5rem; margin-bottom: 0; border-left: 4px solid var(--warning);">
+            <div style="font-size: 0.85rem; color: var(--text-muted); font-weight: bold; text-transform: uppercase; margin-bottom: 0.5rem;">เหรียญคงเหลือในตู้ปัจจุบัน</div>
+            <div style="font-size: 2.3rem; font-weight: bold; color: var(--warning);">{current_stock:,} เหรียญ</div>
+            <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 6px;">มูลค่าคงเหลือ {current_stock * ratio:,.2f} ฿</div>
         </div>
     </div>
     
@@ -1521,6 +2042,7 @@ def sales_pagez():
                 <thead>
                     <tr style="background-color: #f8fafc;">
                         <th style="padding: 12px; border-bottom: 2px solid var(--border); color: var(--text-muted);">วัน-เวลา</th>
+                        <th style="padding: 12px; border-bottom: 2px solid var(--border); color: var(--text-muted);">ช่องทาง / สถานะ</th>
                         <th style="padding: 12px; border-bottom: 2px solid var(--border); color: var(--text-muted);">ยอดเงินที่รับ</th>
                         <th style="padding: 12px; border-bottom: 2px solid var(--border); color: var(--text-muted);">เหรียญที่จ่าย</th>
                     </tr>
@@ -1531,31 +2053,55 @@ def sales_pagez():
             </table>
         </div>
     </div>
+
+    <script>
+        async function resetSalesRound() {{
+            if (!confirm('ยืนยันการรีเซ็ตยอดขายและประวัติเหรียญจ่ายสะสม (โดยคงจำนวนเหรียญคงเหลือในตู้ไว้) หรือไม่?')) return;
+            try {{
+                const res = await fetch('/reset_sales_counter', {{ method: 'POST' }});
+                const data = await res.json();
+                if (data.status === 'success') {{
+                    showToast('รีเซ็ตยอดขายสะสมเรียบร้อยแล้ว!');
+                    setTimeout(() => location.reload(), 600);
+                }} else throw new Error(data.message || 'รีเซ็ตไม่สำเร็จ');
+            }} catch (err) {{
+                showToast(err.message, 'error');
+            }}
+        }}
+    </script>
     """
     return get_page_template("Sales & Exchange", content, "/sales")
+
 
 if __name__ == "__main__":
     if not os.path.exists(CONFIG_SYSTEM_FILE):
         default_system = {
-            "app": {"version": APP_VERSION, "base_path": "/home/pi5/application", "admin_password": "242424", "auto_reboot": False},
+            "app": {"version": APP_VERSION, "base_path": APP_SCRIPT_PATH, "admin_password": "242424", "auto_reboot": False},
             "mqtt": {"broker": "141.98.19.212", "port": 1883},
             "hardware": {"biller_sensor_pin": 25, "coin_sensor_pin": 12, "gpio_relay": 26, "gpio_relay_revert": 21, "tm_clk": 2, "tm_dio": 3},
             "payment": {"api_base": "http://141.98.19.212:5560/api-pay", "api_key": "F8C04-06726831FD", "timeout_seconds": 120},
             "ui": {"background_color": [1, 1, 1, 1], "show_setting_button": True, "contact_title": "ติดต่อเจ้าหน้าที่", "contact_text": "WashLover.com"},
-            "coin_per_baht_ratio": 10, "BILL_PULSE_TIMEOUT": 0.5, "RELAY_MAX_ACTIVE_TIME": 5,
+            "coin_per_baht_ratio": 10,
+            "BILL_PULSE_TIMEOUT": 0.5,
+            "RELAY_MAX_ACTIVE_TIME": 5,
             "SELECT_AMOUNT": [20, 40, 50, 60, 70, 80, 90, 100, 120, 130, 140, 150],
             "BILL_PULSE_MAPPING": {"2": 20, "5": 50, "10": 100, "50": 500, "100": 1000}
         }
-        with open(CONFIG_SYSTEM_FILE, 'w') as f: json.dump(default_system, f, indent=4)
-        
+        atomic_write_json(CONFIG_SYSTEM_FILE, default_system)
+
     if not os.path.exists(COIN_STATE_FILE):
         default_coin_state = {
-            "datetime": str(datetime.now(bangkok_tz)).split('.')[0],
-            "status": True, "active": True, "error": 0,
-            "coin_stock": 0, "current_credit": 0.0,
-            "bill_pulse_count": 0, "coins_dispensed_count": 0
+            "datetime": datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S'),
+            "status": True,
+            "active": True,
+            "error": 0,
+            "coin_stock": 0,
+            "current_credit": 0.0,
+            "bill_pulse_count": 0,
+            "coins_dispensed_count": 0
         }
-        with open(COIN_STATE_FILE, 'w') as f: json.dump(default_coin_state, f, indent=4)
+        with cross_process_file_lock(COIN_LOCK_FILE):
+            atomic_write_json(COIN_STATE_FILE, default_coin_state)
 
     mqtt_thread = Thread(target=mqtt_thread_function, daemon=True)
     mqtt_thread.start()
