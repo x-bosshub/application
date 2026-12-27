@@ -71,6 +71,7 @@ import paho.mqtt.client as mqtt
 # =============================================================================
 
 APP_BASE_PATH = os.environ.get('COIN_APP_BASE_PATH', '/home/pi5/application')
+SUDO_PASSWORD = os.environ.get('COIN_SUDO_PASSWORD', '123456')
 bangkok_tz = pytz.timezone('Asia/Bangkok')
 
 if platform.system() == 'Linux':
@@ -119,6 +120,36 @@ def get_ip():
     finally:
         s.close()
     return ip_addr
+
+
+def run_sudo_command(cmd_args, timeout=30):
+    """
+    รันคำสั่งด้วย sudo แบบส่งรหัสผ่านอัตโนมัติผ่าน stdin (sudo -S -p '')
+    ทำงานได้แม้รันจาก Autostart (Terminal=false) โดยไม่ค้างถามรหัสผ่าน
+    """
+    args_list = list(cmd_args)
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        return subprocess.run(args_list, capture_output=True, text=True, timeout=timeout)
+
+    sudo_pwd = str(APP_CONFIG.get("sudo_password") or SUDO_PASSWORD)
+    full_cmd = ["sudo", "-S", "-p", ""] + args_list
+    return subprocess.run(
+        full_cmd,
+        input=f"{sudo_pwd}\n",
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def trigger_system_reboot():
+    """สั่งรีบูตเครื่องพร้อมส่งรหัสผ่าน sudo อัตโนมัติ"""
+    try:
+        res = run_sudo_command(["reboot"], timeout=10)
+        if res.returncode != 0:
+            run_sudo_command(["/usr/sbin/reboot"], timeout=10)
+    except Exception as e:
+        print(f"[System] Reboot error: {e}")
 
 
 @contextmanager
@@ -199,6 +230,7 @@ APP_CONFIG = {
     "api_key": Config.API_KEY,
     "username": Config.USERNAME,
     "admin_password": Config.PASSWORD,
+    "sudo_password": SUDO_PASSWORD,
     "coin_per_baht_ratio": 10,
     "payment_timeout_seconds": 120,
     "background_color": [1, 1, 1, 1],
@@ -470,6 +502,7 @@ def load_config():
 
                 app_data = sys_data.get('app', {})
                 Config.PASSWORD = app_data.get('admin_password', Config.PASSWORD)
+                APP_CONFIG["sudo_password"] = str(app_data.get('sudo_password', APP_CONFIG.get("sudo_password", SUDO_PASSWORD)))
 
                 mqtt_data = sys_data.get('mqtt', {})
                 Config.MQTT_BROKER = mqtt_data.get('broker', Config.MQTT_BROKER)
@@ -2861,7 +2894,7 @@ class AdminDashboardScreen(Screen):
     def reboot_system(self):
         if hasattr(self, 'lbl_update_status'):
             self.lbl_update_status.text = "กำลังรีสตาร์ทระบบ..."
-        os.system("sudo reboot")
+        threading.Thread(target=trigger_system_reboot, daemon=True).start()
 
     def add_stock_digit(self, digit):
         if self.stock_input == "0":
@@ -2898,9 +2931,18 @@ class AdminDashboardScreen(Screen):
 
         try:
             save_coin_state(raise_error=True)
+        except PermissionError:
+            try:
+                run_sudo_command(["chmod", "-R", "777", APP_BASE_PATH], timeout=10)
+                save_coin_state(raise_error=True)
+            except Exception as e:
+                if hasattr(self, 'show_alert'):
+                    self.show_alert("เซฟไฟล์ไม่เข้า!", f"ไม่สามารถปลดล็อคสิทธิ์ไฟล์อัตโนมัติได้\nError: {e}", is_error=True)
+                Clock.schedule_once(lambda dt: setattr(app, 'is_updating_stock', False), 1.5)
+                return
         except Exception as e:
             if hasattr(self, 'show_alert'):
-                self.show_alert("เซฟไฟล์ไม่เข้า!", f"ไฟล์ถูกล็อคสิทธิ์ Permission ไว้\nรบกวนรัน sudo chmod 777\nError: {e}", is_error=True)
+                self.show_alert("เซฟไฟล์ไม่เข้า!", f"เกิดข้อผิดพลาดในการบันทึกไฟล์\nError: {e}", is_error=True)
             Clock.schedule_once(lambda dt: setattr(app, 'is_updating_stock', False), 1.5)
             return
 
@@ -3044,8 +3086,7 @@ class WifiScreen(Screen):
 
     def _scan_thread(self):
         try:
-            cmd = ["sudo", "nmcli", "-t", "-f", "SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "yes"]
-            result = subprocess.run(cmd, capture_output=True, text=True)
+            result = run_sudo_command(["nmcli", "-t", "-f", "SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "yes"], timeout=25)
 
             if result.returncode != 0:
                 Clock.schedule_once(lambda dt: self.update_status(f"Scan Fail: {result.stderr}"))
@@ -3105,8 +3146,7 @@ class WifiScreen(Screen):
 
     def _connect_thread(self, ssid, password):
         try:
-            cmd = ["sudo", "nmcli", "dev", "wifi", "connect", ssid, "password", password]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = run_sudo_command(["nmcli", "dev", "wifi", "connect", ssid, "password", password], timeout=60)
 
             if result.returncode == 0:
                 Clock.schedule_once(lambda dt: self.update_status(f"เชื่อมต่อ {ssid} สำเร็จ!"))
@@ -3233,4 +3273,4 @@ if __name__ == '__main__':
         print('Application has closed.')
         if APP_CONFIG.get("auto_reboot", False) is True:
             time.sleep(3)
-            os.system("sudo reboot")
+            trigger_system_reboot()
