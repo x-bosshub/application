@@ -267,6 +267,13 @@ def _calculate_coins_from_amount(amount_string: str) -> int:
         return 0
 
 
+def get_coin_ratio() -> int:
+    try:
+        return max(1, int(float(APP_CONFIG.get("coin_per_baht_ratio", 10))))
+    except Exception:
+        return 10
+
+
 def get_min_selectable_coins() -> int:
     """คำนวณจำนวนเหรียญขั้นต่ำของปุ่มราคาที่น้อยที่สุดใน SELECT_AMOUNT"""
     amounts = Config.SELECT_AMOUNT or APP_CONFIG.get("SELECT_AMOUNT") or [20]
@@ -276,6 +283,34 @@ def get_min_selectable_coins() -> int:
         if _calculate_coins_from_amount(str(a)) > 0
     ]
     return min(valid_coins) if valid_coins else 1
+
+
+def get_live_coin_stock() -> int:
+    """
+    ดึงจำนวนเหรียญคงเหลือล่าสุดจาก c_gpio (RAM + ซิงค์ไฟล์หากมีการแก้จากเว็บ api.py) เป็นหลัก
+    และ fallback ไปอ่าน config_coin.json เพื่อให้ยอดตรงกับของจริงทุกเสี้ยววินาที
+    """
+    global c_gpio
+    if c_gpio is not None:
+        try:
+            if hasattr(c_gpio, 'sync_coin_config_if_modified') and not getattr(c_gpio, 'is_dispensing_active', False):
+                c_gpio.sync_coin_config_if_modified()
+            if hasattr(c_gpio, 'COIN_CONFIG') and isinstance(c_gpio.COIN_CONFIG, dict):
+                return max(0, int(c_gpio.COIN_CONFIG.get('coin_stock', 0)))
+        except Exception:
+            pass
+
+    if os.path.exists(Config.COIN_STATE_FILE):
+        try:
+            with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                coin_data = json.load(f)
+            if isinstance(coin_data, dict):
+                return max(0, int(coin_data.get('coin_stock', 0)))
+        except Exception:
+            pass
+
+    app = App.get_running_app()
+    return max(0, int(app.coin_stock)) if app else 0
 
 
 def read_transaction_logs():
@@ -539,17 +574,9 @@ def load_config():
     if app:
         app.min_required_coins = get_min_selectable_coins()
 
-    if os.path.exists(Config.COIN_STATE_FILE):
-        try:
-            with cross_process_file_lock(Config.COIN_LOCK_FILE):
-                with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
-                    coin_data = json.load(f)
-            if app and isinstance(coin_data, dict):
-                app.coin_stock = int(coin_data.get('coin_stock', 0))
-        except Exception as e:
-            print(f"[App] Error loading config_coin.json: {e}")
-            if app:
-                app.coin_stock = 0
+    if os.path.exists(Config.COIN_STATE_FILE) or c_gpio is not None:
+        if app:
+            app.coin_stock = get_live_coin_stock()
     else:
         if app:
             app.coin_stock = 0
@@ -710,23 +737,34 @@ class SafeButton(Button, DebounceMixin):
 class SoftButton(ButtonBehavior, BoxLayout, DebounceMixin):
     text = StringProperty("")
     bg_color = ListProperty([0.2, 0.6, 0.85, 1])
+    text_color = ListProperty([1, 1, 1, 1])
     radius = ListProperty([20, ])
     font_size = NumericProperty('20sp')
+    locked = BooleanProperty(False)
 
     def on_touch_down(self, touch):
-        if self.disabled:
-            return False
         if self.collide_point(*touch.pos):
+            if self.disabled or self.locked:
+                return True
             if not self.check_debounce():
                 return True
+        elif self.disabled or self.locked:
+            return False
         return super().on_touch_down(touch)
 
+    def on_touch_up(self, touch):
+        if self.disabled or self.locked:
+            if touch.grab_current is self:
+                touch.ungrab(self)
+            return False
+        return super().on_touch_up(touch)
+
     def on_press(self):
-        if not self.disabled:
+        if not self.disabled and not self.locked:
             Animation(opacity=0.7, duration=0.1).start(self)
 
     def on_release(self):
-        if not self.disabled:
+        if not self.disabled and not self.locked:
             Animation(opacity=1, duration=0.1).start(self)
 
 
@@ -1044,7 +1082,7 @@ KV_CODE = f"""
         text: root.text
         font_size: root.font_size
         bold: True
-        color: c_white
+        color: root.text_color
         halign: 'center'
         valign: 'middle'
 
@@ -1293,19 +1331,19 @@ KV_CODE = f"""
             spacing: dp(10)
             Label:
                 text: "เลือกจำนวนเงิน"
-                font_size: '32sp'
+                font_size: '30sp'
                 bold: True
-                size_hint_x: 0.45
+                size_hint_x: 0.37
                 halign: 'left'
                 valign: 'middle'
                 text_size: self.size
             Label:
                 id: stock_hint_lbl
-                text: "เหรียญพร้อมจ่าย: " + str(app.coin_stock) + " เหรียญ"
-                font_size: '20sp'
+                text: "พร้อมแลกสูงสุด: " + str(int(app.coin_stock) * int(app.coin_ratio)) + " บ. (" + str(int(app.coin_stock)) + " เหรียญ)"
+                font_size: '19sp'
                 bold: True
                 color: c_primary
-                size_hint_x: 0.37
+                size_hint_x: 0.45
                 halign: 'right'
                 valign: 'middle'
                 text_size: self.size
@@ -1852,10 +1890,20 @@ c_gpio = None
 
 
 class WelcomeScreen(Screen):
+    def on_pre_enter(self, *args):
+        app = App.get_running_app()
+        if app:
+            app.coin_stock = get_live_coin_stock()
+            app.coin_ratio = get_coin_ratio()
+            app.min_required_coins = get_min_selectable_coins()
+
     def start_process(self):
         app = App.get_running_app()
-        min_coins = get_min_selectable_coins()
-        if app.coin_stock < min_coins:
+        live_stock = get_live_coin_stock()
+        if app:
+            app.coin_stock = live_stock
+            app.min_required_coins = get_min_selectable_coins()
+        if live_stock < get_min_selectable_coins():
             return
 
         if check_internet_connection():
@@ -1871,14 +1919,26 @@ class SelectAmountScreen(Screen):
         self._price_buttons = []
         self._stock_bind_uid = None
 
-    def on_enter(self):
+    def on_pre_enter(self, *args):
         load_config()
-        self._rebuild_price_buttons()
         app = App.get_running_app()
+        if app:
+            app.coin_stock = get_live_coin_stock()
+            app.coin_ratio = get_coin_ratio()
+            app.min_required_coins = get_min_selectable_coins()
+        self._rebuild_price_buttons()
         if app and self._stock_bind_uid is None:
             self._stock_bind_uid = app.fbind('coin_stock', self._on_live_stock_changed)
 
-    def on_leave(self):
+    def on_enter(self, *args):
+        # อัปเดตสถานะซ้ำอีกครั้งหลังจบ Transition เพื่อให้มั่นใจว่าปุ่มถูกล็อคตรงตามเหรียญล่าสุด 100%
+        live_stock = get_live_coin_stock()
+        app = App.get_running_app()
+        if app and int(app.coin_stock) != live_stock:
+            app.coin_stock = live_stock
+        self._on_live_stock_changed(app, live_stock)
+
+    def on_leave(self, *args):
         app = App.get_running_app()
         if app and self._stock_bind_uid is not None:
             try:
@@ -1887,51 +1947,72 @@ class SelectAmountScreen(Screen):
                 pass
             self._stock_bind_uid = None
 
+    def _is_amount_allowed(self, amount_val, needed_coins, current_stock):
+        ratio = get_coin_ratio()
+        available_baht = current_stock * ratio
+        try:
+            amt_num = float(amount_val)
+        except Exception:
+            return False
+        return (needed_coins > 0) and (current_stock >= needed_coins) and (amt_num <= available_baht)
+
     def _rebuild_price_buttons(self):
+        if not self.ids or 'grid_prices' not in self.ids:
+            return
         grid = self.ids.grid_prices
         grid.clear_widgets()
         self._price_buttons = []
+        current_stock = get_live_coin_stock()
         app = App.get_running_app()
-        current_stock = int(app.coin_stock) if app else 0
+        if app:
+            app.coin_stock = current_stock
+            app.coin_ratio = get_coin_ratio()
 
-        for amount in Config.SELECT_AMOUNT:
+        amounts = APP_CONFIG.get("SELECT_AMOUNT") or Config.SELECT_AMOUNT or []
+        for amount in amounts:
             needed_coins = _calculate_coins_from_amount(str(amount))
-            btn = SoftButton(font_size='23sp')
-            btn.bind(on_release=lambda x, a=amount: self.select_amount(a))
+            btn = SoftButton(font_size='22sp')
+            btn.bind(on_release=lambda inst, a=amount: self._on_price_button_tapped(inst, a))
             self._apply_button_stock_state(btn, amount, needed_coins, current_stock)
             grid.add_widget(btn)
             self._price_buttons.append((btn, amount, needed_coins))
 
+    def _on_price_button_tapped(self, btn_instance, amount):
+        if getattr(btn_instance, 'locked', False) or getattr(btn_instance, 'disabled', False):
+            return
+        self.select_amount(amount)
+
     def _apply_button_stock_state(self, btn, amount, needed_coins, current_stock):
-        if needed_coins > 0 and current_stock >= needed_coins:
+        if self._is_amount_allowed(amount, needed_coins, current_stock):
             btn.text = f"{amount} บาท\n({needed_coins} เหรียญ)"
             btn.bg_color = [0.2, 0.6, 0.85, 1]
+            btn.text_color = [1, 1, 1, 1]
+            btn.locked = False
             btn.disabled = False
             btn.opacity = 1.0
         else:
             btn.text = f"{amount} บาท\n(เหรียญไม่พอ)"
-            btn.bg_color = [0.66, 0.70, 0.75, 1]
-            btn.disabled = True
-            btn.opacity = 0.65
+            btn.bg_color = [0.78, 0.81, 0.85, 1]
+            btn.text_color = [0.42, 0.46, 0.52, 1]
+            btn.locked = True
+            btn.opacity = 0.85
 
     def _on_live_stock_changed(self, instance, new_stock):
-        st = int(new_stock)
+        st = max(0, int(new_stock))
         for btn, amount, needed_coins in self._price_buttons:
             self._apply_button_stock_state(btn, amount, needed_coins, st)
         if st < get_min_selectable_coins() and self.manager and self.manager.current == 'select_amount':
             self.manager.current = 'welcome'
 
     def select_amount(self, amount):
+        current_stock = get_live_coin_stock()
         app = App.get_running_app()
-        current_stock = int(app.coin_stock) if app else 0
+        if app:
+            app.coin_stock = current_stock
         needed_coins = _calculate_coins_from_amount(str(amount))
 
-        if needed_coins <= 0 or current_stock < needed_coins:
+        if not self._is_amount_allowed(amount, needed_coins, current_stock):
             self._rebuild_price_buttons()
-            self.manager.get_screen('error').set_error(
-                f"เหรียญในตู้ไม่เพียงพอสำหรับ {amount} บาท (เหลือ {current_stock} เหรียญ)"
-            )
-            self.manager.current = 'error'
             return
 
         if check_internet_connection():
@@ -1962,10 +2043,14 @@ class PaymentScreen(Screen):
         self.ids.qr_image.opacity = 0
         self.ids.timer_label.text = ""
 
+        live_stock = get_live_coin_stock()
         app = App.get_running_app()
+        if app:
+            app.coin_stock = live_stock
         needed_coins = _calculate_coins_from_amount(str(self.amount_to_pay))
-        if app and int(app.coin_stock) < needed_coins:
-            self.fail_transaction("ขออภัย เหรียญในตู้ไม่เพียงพอสำหรับยอดนี้")
+        available_baht = live_stock * get_coin_ratio()
+        if needed_coins <= 0 or live_stock < needed_coins or float(self.amount_to_pay) > available_baht:
+            self.fail_transaction(f"ขออภัย เหรียญในตู้ไม่เพียงพอ (เหลือ {live_stock} เหรียญ / {available_baht} บาท)")
             return
 
         self.ids.status_label.text = "กำลังสร้าง QR Code..."
@@ -3167,6 +3252,7 @@ class CoinMachineApp(App):
     SERAIL_ID = StringProperty(Config.SERAIL_ID)
     config = APP_CONFIG
     coin_stock = NumericProperty(0)
+    coin_ratio = NumericProperty(10)
     min_required_coins = NumericProperty(2)
     GET_IP = StringProperty(get_ip())
     APP_VERSION = StringProperty(APP_VERSION)
@@ -3185,6 +3271,9 @@ class CoinMachineApp(App):
             mqtt_client.loop_start()
 
         c_gpio = coin_dispenser.CoinDispenserManager()
+        self.coin_stock = get_live_coin_stock()
+        self.coin_ratio = get_coin_ratio()
+        self.min_required_coins = get_min_selectable_coins()
 
         from kivy.metrics import Metrics
         from kivy.core.window import Window
@@ -3219,14 +3308,11 @@ class CoinMachineApp(App):
         if self.is_updating_stock:
             return
 
-        if os.path.exists(Config.COIN_STATE_FILE):
-            try:
-                with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    self.coin_stock = int(data.get('coin_stock', 0))
-            except Exception:
-                pass
+        try:
+            self.coin_stock = get_live_coin_stock()
+            self.coin_ratio = get_coin_ratio()
+        except Exception:
+            pass
 
     def logout(self):
         self.root.current = 'welcome'
