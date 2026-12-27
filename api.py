@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -33,6 +34,7 @@ bangkok_tz = pytz.timezone('Asia/Bangkok')
 APP_SCRIPT_NAME = "app.py"
 APP_SCRIPT_PATH = os.environ.get("COIN_APP_BASE_PATH", "/home/pi5/application")
 UPDATE_API_URL = "http://141.98.19.190:4000/api/coin_machine"
+COIN_SERVER_BASE_URL = os.environ.get("COIN_SERVER_BASE_URL", "http://141.98.19.212:5003").rstrip("/")
 
 
 def get_ip():
@@ -127,6 +129,7 @@ MQTT_BROKER = "141.98.19.212"
 MQTT_PORT = 1883
 COMMAND_TOPIC = f"devices/{DEVICE_ID}/commands"
 STATUS_TOPIC = f"devices/{DEVICE_ID}/status"
+COIN_MACHINE_STATUS_TOPIC = f"coin_machine/{DEVICE_ID_RAW}/status"
 COIN_MACHINE_COMMAND_TOPIC = f"coin_machine/{DEVICE_ID_RAW}/command"
 COIN_MACHINE_RESPONSE_TOPIC = f"coin_machine/{DEVICE_ID_RAW}/response"
 admin_password = "242424"
@@ -145,17 +148,114 @@ mqtt_is_connected = False
 app.secret_key = os.environ.get('FLASK_SECRET_KEY', 'washlover')
 
 
-def publish_coin_machine_mqtt(topic, payload):
-    """ส่งข้อความ MQTT เพื่อซิงค์สต็อกหรือคำสั่งรีเซ็ตไปยัง coin_dispenser.py และ server.py ทันที"""
+def publish_coin_machine_mqtt(topic, payload, retain=False):
+    """ส่งข้อความ MQTT เพื่อซิงค์สต็อก สถานะ หรือคำสั่งรีเซ็ตไปยัง coin_dispenser.py และ server.py ทันที"""
     global mqtt_client
     if mqtt_client is not None:
         try:
             if mqtt_client.is_connected():
-                mqtt_client.publish(topic, json.dumps(payload, ensure_ascii=False), qos=1)
+                mqtt_client.publish(topic, json.dumps(payload, ensure_ascii=False), qos=1, retain=retain)
                 return True
         except Exception as e:
             print(f"[API MQTT] Publish error: {e}")
     return False
+
+
+# ==========================================
+# BRANCH NAME (set_name) LOCAL & SERVER SYNC
+# ==========================================
+def get_saved_branch_name():
+    """อ่านชื่อสาขาที่บันทึกไว้ใน config.json"""
+    if not os.path.exists(CONFIG_SYSTEM_FILE):
+        return ""
+    try:
+        with open(CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            return str(d.get("app", {}).get("branch_name", d.get("branch_name", "")) or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def save_local_branch_name(branch_name):
+    """บันทึกชื่อสาขาเก็บไว้ใน config.json ของเครื่อง"""
+    name_clean = str(branch_name or "").strip()
+    sys_data = {}
+    if os.path.exists(CONFIG_SYSTEM_FILE):
+        try:
+            with open(CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                sys_data = loaded
+        except Exception:
+            sys_data = {}
+
+    if "app" not in sys_data or not isinstance(sys_data["app"], dict):
+        sys_data["app"] = {}
+    sys_data["app"]["branch_name"] = name_clean
+    atomic_write_json(CONFIG_SYSTEM_FILE, sys_data)
+    return name_clean
+
+
+def push_branch_name_to_server(branch_name, device_id=None):
+    """
+    ส่งชื่อสาขาไปยัง server.py ผ่าน POST /api/set_name/<device_id> ด้วย payload {"name": branch_name}
+    หาก Server ตอบ 404 (Device not found เพราะตู้เพิ่งเปิดใหม่ยังไม่เคยส่ง MQTT)
+    จะส่งสถานะเริ่มต้นไปสร้าง Device บน Server ให้อัตโนมัติแล้วลองส่งซ้ำ 1 ครั้ง
+    """
+    target_device = str(device_id or DEVICE_ID_RAW).strip()
+    safe_device_path = urllib.parse.quote(target_device, safe="")
+    url = f"{COIN_SERVER_BASE_URL}/api/set_name/{safe_device_path}"
+    payload = {"name": str(branch_name)}
+
+    try:
+        res = requests.post(url, json=payload, timeout=6)
+        if res.status_code == 404:
+            # ส่ง MQTT status เพื่อให้ server.py สร้าง device_id ใน statistics["by_device"] ก่อน
+            try:
+                with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
+                    temp = round(int(f.read()) / 1000.0, 1)
+            except Exception:
+                temp = "N/A"
+            publish_coin_machine_mqtt(
+                COIN_MACHINE_STATUS_TOPIC,
+                {
+                    "version": APP_VERSION,
+                    "status": "online",
+                    "datetime": datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S'),
+                    "ip_address": get_ip(),
+                    "temp": temp,
+                    "config": read_coin_cfg(),
+                },
+                retain=True,
+            )
+            time.sleep(0.7)
+            res = requests.post(url, json=payload, timeout=6)
+
+        try:
+            body = res.json()
+        except Exception:
+            body = {}
+
+        if res.status_code == 200 and body.get("success") is True:
+            return {"ok": True, "status_code": 200, "message": "ซิงค์ชื่อสาขาไปยัง Server สำเร็จ"}
+        err_msg = body.get("error") or f"Server ตอบกลับรหัส {res.status_code}"
+        return {"ok": False, "status_code": res.status_code, "message": str(err_msg)}
+    except Exception as e:
+        return {"ok": False, "status_code": 0, "message": f"ไม่สามารถเชื่อมต่อ Server ได้ ({e})"}
+
+
+def set_and_sync_branch_name(branch_name):
+    """บันทึกชื่อสาขาลงเครื่องและส่งไปอัปเดตที่ server.py ทันที"""
+    saved_name = save_local_branch_name(branch_name)
+    sync_result = push_branch_name_to_server(saved_name)
+    return {
+        "branch_name": saved_name,
+        "synced_server": sync_result["ok"],
+        "server_message": sync_result["message"],
+        "server_status_code": sync_result["status_code"],
+    }
 
 
 # ==========================================
@@ -202,7 +302,7 @@ SHARED_CSS = """
     
     /* Main Content */
     .main-wrapper { flex: 1; margin-left: var(--sidebar-width); display: flex; flex-direction: column; min-height: 100vh; }
-    .topbar { height: 64px; background-color: var(--surface); border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0 2rem; justify-content: space-between; }
+    .topbar { min-height: 64px; background-color: var(--surface); border-bottom: 1px solid var(--border); display: flex; align-items: center; padding: 0.5rem 2rem; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
     .content-area { padding: 2rem; flex: 1; overflow-y: auto; }
     
     .page-title { font-size: 1.5rem; font-weight: 600; margin-bottom: 1.5rem; color: var(--text-main); }
@@ -263,6 +363,7 @@ SHARED_CSS = """
     #toast-container { position: fixed; bottom: 20px; right: 20px; z-index: 9999; display: flex; flex-direction: column; gap: 10px; }
     .toast { min-width: 250px; background: white; border-left: 4px solid var(--primary); box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1); padding: 1rem 1.2rem; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; animation: slideIn 0.3s ease-out forwards; }
     .toast.success { border-left-color: var(--success); }
+    .toast.warning { border-left-color: var(--warning); }
     .toast.error { border-left-color: var(--danger); }
     .toast-close { cursor: pointer; color: var(--text-muted); font-weight: bold; margin-left: 15px; }
     @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
@@ -307,6 +408,48 @@ SHARED_CSS = """
         document.body.appendChild(container);
         return container;
     }
+
+    async function saveBranchNameToServer(inputId, btnId) {
+        const inputEl = document.getElementById(inputId);
+        const btnEl = btnId ? document.getElementById(btnId) : null;
+        if (!inputEl) return;
+        const nameVal = inputEl.value.trim();
+        if (!nameVal) {
+            showToast('กรุณาระบุชื่อสาขา', 'error');
+            return;
+        }
+        const origText = btnEl ? btnEl.innerText : '';
+        if (btnEl) {
+            btnEl.disabled = true;
+            btnEl.innerText = 'กำลังบันทึก...';
+        }
+        try {
+            const res = await fetch('/api/branch_name/set', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: nameVal })
+            });
+            const data = await res.json();
+            if (data.status === 'success' || data.status === 'warning') {
+                const badge = document.getElementById('topbar-branch-badge');
+                if (badge) {
+                    badge.textContent = '🏪 สาขา: ' + data.branch_name;
+                    badge.style.background = '#dcfce7';
+                    badge.style.color = '#15803d';
+                }
+                showToast(data.message, data.status);
+            } else {
+                throw new Error(data.message || 'บันทึกชื่อสาขาไม่สำเร็จ');
+            }
+        } catch (err) {
+            showToast(err.message, 'error');
+        } finally {
+            if (btnEl) {
+                btnEl.disabled = false;
+                btnEl.innerText = origText;
+            }
+        }
+    }
 </script>
 """
 
@@ -341,6 +484,22 @@ def render_sidebar(active_path):
 
 
 def get_page_template(title, content, active_path="/"):
+    branch_name = get_saved_branch_name()
+    if branch_name:
+        branch_badge_html = (
+            f'<a href="/coin_settings" id="topbar-branch-badge" '
+            f'style="text-decoration:none; font-size:0.88rem; background:#dcfce7; color:#15803d; '
+            f'padding:4px 12px; border-radius:20px; font-weight:600;">'
+            f'🏪 สาขา: {html.escape(branch_name)}</a>'
+        )
+    else:
+        branch_badge_html = (
+            '<a href="/coin_settings" id="topbar-branch-badge" '
+            'style="text-decoration:none; font-size:0.88rem; background:#fef3c7; color:#b45309; '
+            'padding:4px 12px; border-radius:20px; font-weight:600;">'
+            '🏪 ยังไม่ได้ตั้งชื่อสาขา (คลิกเพื่อตั้งชื่อ)</a>'
+        )
+
     return f"""
     <!DOCTYPE html>
     <html lang="th">
@@ -355,7 +514,10 @@ def get_page_template(title, content, active_path="/"):
             {render_sidebar(active_path)}
             <div class="main-wrapper">
                 <header class="topbar">
-                    <div style="font-weight: 500; color: var(--text-muted);">Device ID: {html.escape(DEVICE_ID_RAW)}</div>
+                    <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                        <div style="font-weight: 500; color: var(--text-muted);">Device ID: {html.escape(DEVICE_ID_RAW)}</div>
+                        {branch_badge_html}
+                    </div>
                     <div style="font-size: 0.9rem; background: #e0e7ff; color: var(--primary); padding: 4px 12px; border-radius: 20px; font-weight: 600;">v{APP_VERSION}</div>
                 </header>
                 <main class="content-area">
@@ -420,6 +582,13 @@ def process_command(command):
     try:
         if action == "get_status":
             response.update(get_status())
+        elif action in ("set_name", "set_branch_name"):
+            new_name = command.get("name", "")
+            if isinstance(new_name, str) and new_name.strip():
+                res = set_and_sync_branch_name(new_name)
+                response.update({"status": "success" if res["synced_server"] else "warning", **res})
+            else:
+                response.update({"status": "error", "message": "Invalid branch name"})
         elif action == "read_url":
             url_to_read = command.get("url")
             if url_to_read:
@@ -497,6 +666,10 @@ def on_connect(client, userdata, flags, rc):
         mqtt_is_connected = True
         client.subscribe(COMMAND_TOPIC)
         client.publish(STATUS_TOPIC, json.dumps(get_status(), ensure_ascii=False))
+        # ซิงค์ชื่อสาขาที่บันทึกไว้ในเครื่องไปยัง server.py อัตโนมัติเมื่อออนไลน์
+        saved_branch = get_saved_branch_name()
+        if saved_branch:
+            Thread(target=push_branch_name_to_server, args=(saved_branch,), daemon=True).start()
     else:
         mqtt_is_connected = False
 
@@ -588,6 +761,7 @@ def get_status():
     return {
         "timestamp": time.time(),
         "device_id": DEVICE_ID_RAW,
+        "branch_name": get_saved_branch_name(),
         "status": "online",
         "device_type": "coin_machine",
         "serial_number": DEVICE_ID_RAW,
@@ -699,8 +873,15 @@ def update_firmware():
 
 
 def re_firmware():
+    prev_branch = get_saved_branch_name()
     default_system = {
-        "app": {"version": APP_VERSION, "base_path": APP_SCRIPT_PATH, "admin_password": "789789", "auto_reboot": False},
+        "app": {
+            "version": APP_VERSION,
+            "base_path": APP_SCRIPT_PATH,
+            "admin_password": "789789",
+            "auto_reboot": False,
+            "branch_name": prev_branch,
+        },
         "mqtt": {"broker": "141.98.19.212", "port": 1883},
         "hardware": {"biller_sensor_pin": 25, "coin_sensor_pin": 12, "gpio_relay": 26, "gpio_relay_revert": 21, "tm_clk": 2, "tm_dio": 3},
         "payment": {"api_base": "http://141.98.19.212:5560/api-pay", "api_key": "F8C04-06726831FD", "timeout_seconds": 120},
@@ -851,6 +1032,7 @@ def read_setting_file():
         with open(CONFIG_SYSTEM_FILE, 'r', encoding='utf-8') as f:
             d = json.load(f)
             return {
+                "branch_name": d.get("app", {}).get("branch_name", ""),
                 "background_color": d.get("ui", {}).get("background_color", [1, 1, 1, 1]),
                 "show_setting_button": d.get("ui", {}).get("show_setting_button", True),
                 "auto_reboot": d.get("app", {}).get("auto_reboot", False),
@@ -879,6 +1061,10 @@ def read_config_file():
 def write_config_file(data):
     try:
         atomic_write_json(CONFIG_SYSTEM_FILE, data)
+        if isinstance(data, dict):
+            new_branch = str(data.get("app", {}).get("branch_name", "") or "").strip()
+            if new_branch:
+                Thread(target=push_branch_name_to_server, args=(new_branch,), daemon=True).start()
         return {"status": "success"}
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -1028,12 +1214,51 @@ def check_for_updates():
 # ==========================================
 # ROUTES
 # ==========================================
+@app.route('/api/branch_name/set', methods=['POST'])
+def api_set_branch_name():
+    if not session.get('logged_in'):
+        return jsonify({"status": "error", "message": "Unauthorized"}), 401
+    req_data = request.json or {}
+    name = req_data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return jsonify({"status": "error", "message": "กรุณาระบุชื่อสาขาที่ถูกต้อง"}), 400
+
+    result = set_and_sync_branch_name(name.strip())
+    if result["synced_server"]:
+        return jsonify({
+            "status": "success",
+            "branch_name": result["branch_name"],
+            "synced_server": True,
+            "message": f"ตั้งชื่อสาขา '{result['branch_name']}' และซิงค์ไปยัง Server เรียบร้อยแล้ว!",
+        })
+    return jsonify({
+        "status": "warning",
+        "branch_name": result["branch_name"],
+        "synced_server": False,
+        "message": f"บันทึกชื่อ '{result['branch_name']}' ในเครื่องแล้ว แต่ยังซิงค์ Server ไม่สำเร็จ: {result['server_message']}",
+    })
+
+
 @app.route('/')
 def start_appmain():
     if not session.get('logged_in'):
         return LOGIN_HTML
+    current_branch = html.escape(get_saved_branch_name(), quote=True)
     content = f"""
     <h1 class="page-title">Overview Dashboard</h1>
+
+    <div class="card" style="border-left: 4px solid var(--primary); padding: 1.25rem 1.5rem; margin-bottom: 1.25rem;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap: 16px; flex-wrap: wrap;">
+            <div>
+                <div style="font-weight: 600; font-size: 1.05rem; color: var(--text-main);">🏪 ชื่อสาขา / ชื่อตู้แลกเหรียญ (ซิงค์ไปยังระบบส่วนกลาง)</div>
+                <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 2px;">ชื่อนี้จะไปแสดงเป็นชื่อเครื่องบนหน้า Dashboard ของ Server ทันที</div>
+            </div>
+            <div style="display:flex; gap: 10px; align-items:center; flex: 1; min-width: 280px; max-width: 480px;">
+                <input type="text" id="dash_branch_name" value="{current_branch}" placeholder="เช่น สาขาลาดกระบัง 1" style="font-weight: 600;">
+                <button type="button" id="dash_branch_btn" onclick="saveBranchNameToServer('dash_branch_name', 'dash_branch_btn')" class="btn btn-primary" style="white-space: nowrap;">💾 บันทึกชื่อสาขา</button>
+            </div>
+        </div>
+    </div>
     
     <div class="grid-cards" style="grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); margin-bottom: 10px;">
         <div class="card" style="padding: 15px; border-left: 4px solid #ef4444;">
@@ -1087,7 +1312,7 @@ def start_appmain():
         <a href="/coin_settings" class="stat-card">
             <div class="stat-icon">🪙</div>
             <div class="stat-title">Coin Configuration</div>
-            <div class="stat-desc">จัดการสต็อกเหรียญและตั้งค่าระบบ</div>
+            <div class="stat-desc">ตั้งชื่อสาขา จัดการสต็อกเหรียญ และตั้งค่าระบบ</div>
         </a>
         <a href="/cmd" class="stat-card">
             <div class="stat-icon">⚡</div>
@@ -1362,9 +1587,18 @@ def coin_settings_form():
 
     coin_state = read_coin_cfg()
     current_stock = coin_state.get('coin_stock', 0) if isinstance(coin_state, dict) else 0
+    current_branch = html.escape(get_saved_branch_name(), quote=True)
 
     content = f"""
     <h1 class="page-title">Coin Configuration</h1>
+
+    <div class="card" style="border-left: 4px solid var(--primary);">
+        <div class="card-header" style="color: var(--primary);">🏪 ตั้งชื่อสาขา / ชื่อตู้ (ซิงค์ไปยัง Server อัตโนมัติ)</div>
+        <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
+            <input type="text" id="coin_cfg_branch_name" value="{current_branch}" placeholder="ระบุชื่อสาขา เช่น สาขาลาดกระบัง 1" style="max-width: 380px; font-size: 1.05rem; font-weight: 600;">
+            <button type="button" id="coin_cfg_branch_btn" onclick="saveBranchNameToServer('coin_cfg_branch_name', 'coin_cfg_branch_btn')" class="btn btn-primary">💾 บันทึกชื่อสาขาไปยัง Server</button>
+        </div>
+    </div>
     
     <div class="card" style="border-left: 4px solid var(--warning);">
         <div class="card-header" style="color: var(--warning);">🪙 จัดการสต็อกเหรียญ (Coin Stock — ซิงค์หน้าตู้และ Server อัตโนมัติ)</div>
@@ -1525,11 +1759,17 @@ def settings_form():
     s = read_setting_file()
     bg = s.get('background_color', [1, 1, 1, 1])
     hex_color = f"#{int(bg[0] * 255):02x}{int(bg[1] * 255):02x}{int(bg[2] * 255):02x}"
+    current_branch = html.escape(str(s.get('branch_name', '')), quote=True)
 
     content = f"""
     <h1 class="page-title">API & Interface Settings</h1>
     <div class="card">
         <form id="settingsForm">
+            <div class="form-group">
+                <label>🏪 ชื่อสาขา / ชื่อตู้ (ซิงค์ไปยัง Server อัตโนมัติ)</label>
+                <input type="text" id="branch_name_input" value="{current_branch}" placeholder="เช่น สาขาลาดกระบัง 1">
+            </div>
+
             <div class="form-group">
                 <label>UI Background Color</label>
                 <div class="color-picker-wrapper">
@@ -1581,6 +1821,7 @@ def settings_form():
             e.preventDefault();
             try {{
                 const payload = {{
+                    branch_name: document.getElementById('branch_name_input').value.trim(),
                     background_color: JSON.parse(document.getElementById('bg_input').value.replace(/'/g, '"')),
                     show_setting_button: document.getElementById('btn_set').checked,
                     auto_reboot: document.getElementById('auto_reboot').checked,
@@ -1593,8 +1834,18 @@ def settings_form():
                     username: "{html.escape(str(s.get('username', DEVICE_ID_RAW)), quote=True)}"
                 }};
                 const res = await fetch('/bg_settings/write', {{ method: 'POST', headers: {{ 'Content-Type': 'application/json' }}, body: JSON.stringify(payload) }});
-                if ((await res.json()).status === 'success') showToast('Settings Updated Successfully!');
-                else throw new Error('Failed to update');
+                const data = await res.json();
+                if (data.status === 'success' || data.status === 'warning') {{
+                    if (payload.branch_name) {{
+                        const badge = document.getElementById('topbar-branch-badge');
+                        if (badge) {{
+                            badge.textContent = '🏪 สาขา: ' + payload.branch_name;
+                            badge.style.background = '#dcfce7';
+                            badge.style.color = '#15803d';
+                        }}
+                    }}
+                    showToast(data.message || 'Settings Updated Successfully!', data.status);
+                }} else throw new Error(data.message || 'Failed to update');
             }} catch(err) {{ showToast(err.message, 'error'); }}
         }});
     </script>
@@ -1623,6 +1874,10 @@ def api_write_bg_settings():
         sys_data["app"]["auto_reboot"] = req_data.get("auto_reboot", sys_data["app"].get("auto_reboot"))
         sys_data["app"]["admin_password"] = req_data.get("admin_password", sys_data["app"].get("admin_password"))
 
+        old_branch = str(sys_data["app"].get("branch_name", "") or "").strip()
+        new_branch = str(req_data.get("branch_name", old_branch) or "").strip()
+        sys_data["app"]["branch_name"] = new_branch
+
         if "payment" not in sys_data:
             sys_data["payment"] = {}
         sys_data["payment"]["timeout_seconds"] = req_data.get("payment_timeout_seconds", sys_data["payment"].get("timeout_seconds"))
@@ -1631,7 +1886,16 @@ def api_write_bg_settings():
         sys_data["coin_per_baht_ratio"] = req_data.get("coin_per_baht_ratio", sys_data.get("coin_per_baht_ratio", 10))
 
         atomic_write_json(CONFIG_SYSTEM_FILE, sys_data)
-        return jsonify({"status": "success"})
+
+        if new_branch:
+            sync_res = push_branch_name_to_server(new_branch)
+            if not sync_res["ok"]:
+                return jsonify({
+                    "status": "warning",
+                    "message": f"บันทึกการตั้งค่าในเครื่องแล้ว แต่ซิงค์ชื่อสาขาไปยัง Server ไม่สำเร็จ: {sync_res['message']}",
+                })
+
+        return jsonify({"status": "success", "message": "บันทึกการตั้งค่าและซิงค์ชื่อสาขาเรียบร้อยแล้ว!"})
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -2076,7 +2340,13 @@ def sales_pagez():
 if __name__ == "__main__":
     if not os.path.exists(CONFIG_SYSTEM_FILE):
         default_system = {
-            "app": {"version": APP_VERSION, "base_path": APP_SCRIPT_PATH, "admin_password": "242424", "auto_reboot": False},
+            "app": {
+                "version": APP_VERSION,
+                "base_path": APP_SCRIPT_PATH,
+                "admin_password": "242424",
+                "auto_reboot": False,
+                "branch_name": "",
+            },
             "mqtt": {"broker": "141.98.19.212", "port": 1883},
             "hardware": {"biller_sensor_pin": 25, "coin_sensor_pin": 12, "gpio_relay": 26, "gpio_relay_revert": 21, "tm_clk": 2, "tm_dio": 3},
             "payment": {"api_base": "http://141.98.19.212:5560/api-pay", "api_key": "F8C04-06726831FD", "timeout_seconds": 120},
