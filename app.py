@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # app.py
-# Hybrid Version (Updated History Overview, Accurate Transaction Aggregation & Coin Reset)
+# Hybrid Version (Dynamic QR Price Stock Guard + History Overview + Coin Reset)
 
 APP_VERSION = "5.7.3"
 import os
@@ -176,7 +176,6 @@ class Config:
     TXN_LOCK_FILE = os.path.join(APP_BASE_PATH, '.transactions.lock')
     SERAIL_ID = get_raspberry_serial_number() or "unknown_device"
 
-    # Default values (จะถูกโหลดทับด้วย load_config ถอยหลังกลับไปหา JSON)
     PAYMENT_API_BASE = "http://141.98.19.212:5560/api-pay"
     API_KEY = "F8C04-06726831FD"
     USERNAME = SERAIL_ID
@@ -236,6 +235,17 @@ def _calculate_coins_from_amount(amount_string: str) -> int:
         return 0
 
 
+def get_min_selectable_coins() -> int:
+    """คำนวณจำนวนเหรียญขั้นต่ำของปุ่มราคาที่น้อยที่สุดใน SELECT_AMOUNT"""
+    amounts = Config.SELECT_AMOUNT or APP_CONFIG.get("SELECT_AMOUNT") or [20]
+    valid_coins = [
+        _calculate_coins_from_amount(str(a))
+        for a in amounts
+        if _calculate_coins_from_amount(str(a)) > 0
+    ]
+    return min(valid_coins) if valid_coins else 1
+
+
 def read_transaction_logs():
     if not os.path.exists(Config.TRANSACTION_LOG_FILE):
         return []
@@ -288,7 +298,6 @@ def summarize_transactions(raw_logs):
     if not isinstance(raw_logs, list):
         raw_logs = []
 
-    # ป้องกันการนับเหรียญซ้ำจากไฟล์ Log รุ่นเก่า (กรณีแยกบรรทัด qr_payment กับ dispense ที่ใช้ refId เดียวกัน)
     qr_entries_by_ref = {}
     for entry in raw_logs:
         if not isinstance(entry, dict):
@@ -309,7 +318,6 @@ def summarize_transactions(raw_logs):
         except (TypeError, ValueError):
             raw_amt = 0.0
 
-        # หากเป็นรายการ dispense จากโค้ดรุ่นเก่าที่ตามหลัง qr_payment ด้วย refId เดียวกันและ amount=0 ให้ยุบรวมกัน
         if (
             txn_type == 'dispense'
             and raw_amt == 0
@@ -336,7 +344,6 @@ def summarize_transactions(raw_logs):
     shortage_coins = 0
     rv_rows = []
 
-    # เรียงจากรายการล่าสุดขึ้นบนสุด
     for idx, item in enumerate(reversed(merged_logs)):
         ts_raw = str(item.get('timestamp') or item.get('datetime') or item.get('log_timestamp') or '-')
         time_str = ts_raw.replace('T', ' ')[:19]
@@ -352,7 +359,6 @@ def summarize_transactions(raw_logs):
         except (TypeError, ValueError):
             amt = 0.0
 
-        # ดึงจำนวนเหรียญที่จ่ายออกจริงเป็นหลัก (รองรับกรณีเหรียญหมดกลางคัน)
         if '_legacy_dispensed' in item:
             raw_coins = item.get('_legacy_dispensed', 0)
         elif 'coins_dispensed' in item:
@@ -377,7 +383,6 @@ def summarize_transactions(raw_logs):
         is_admin = (source in ('admin', 'workplace')) or (comment in ('Admin', 'Workplace'))
         is_qr = (txn_type == 'qr_payment') or (source == 'qr_payment')
 
-        # สะสมยอดเงินและจำนวนเหรียญ
         total_coins += coins_out
         if is_admin:
             admin_coins += coins_out
@@ -397,7 +402,6 @@ def summarize_transactions(raw_logs):
             if not is_over_dispense and not is_biller_glitch and coins_target > coins_out:
                 shortage_coins += (coins_target - coins_out)
 
-        # กำหนดป้ายช่องทาง สี และข้อความรายละเอียดสำหรับแต่ละแถว
         if is_over_dispense:
             badge_text = "เหรียญเกิน"
             badge_color = [0.85, 0.35, 0.35, 1]
@@ -499,6 +503,9 @@ def load_config():
         save_system_config()
 
     app = App.get_running_app()
+    if app:
+        app.min_required_coins = get_min_selectable_coins()
+
     if os.path.exists(Config.COIN_STATE_FILE):
         try:
             with cross_process_file_lock(Config.COIN_LOCK_FILE):
@@ -547,6 +554,11 @@ def save_system_config():
 
         sys_data["coin_per_baht_ratio"] = APP_CONFIG.get("coin_per_baht_ratio", 10)
         sys_data["SELECT_AMOUNT"] = APP_CONFIG.get("SELECT_AMOUNT", Config.SELECT_AMOUNT)
+
+    Config.SELECT_AMOUNT = APP_CONFIG.get("SELECT_AMOUNT", Config.SELECT_AMOUNT)
+    app = App.get_running_app()
+    if app:
+        app.min_required_coins = get_min_selectable_coins()
 
     try:
         atomic_write_json(Config.SYSTEM_CONFIG_FILE, sys_data)
@@ -669,16 +681,20 @@ class SoftButton(ButtonBehavior, BoxLayout, DebounceMixin):
     font_size = NumericProperty('20sp')
 
     def on_touch_down(self, touch):
+        if self.disabled:
+            return False
         if self.collide_point(*touch.pos):
             if not self.check_debounce():
                 return True
         return super().on_touch_down(touch)
 
     def on_press(self):
-        Animation(opacity=0.7, duration=0.1).start(self)
+        if not self.disabled:
+            Animation(opacity=0.7, duration=0.1).start(self)
 
     def on_release(self):
-        Animation(opacity=1, duration=0.1).start(self)
+        if not self.disabled:
+            Animation(opacity=1, duration=0.1).start(self)
 
 
 class CircleButton(ButtonBehavior, BoxLayout, DebounceMixin):
@@ -1214,13 +1230,13 @@ KV_CODE = f"""
                 font_size: '24sp'
                 color: c_primary_dark
         Label:
-            text: "ขออภัย เหรียญหมดชั่วคราว"
-            font_size: '30sp'
+            text: "ขออภัย เหรียญหมดชั่วคราว" if app.coin_stock <= 0 else "ขออภัย เหรียญในตู้ไม่พอให้บริการขั้นต่ำ"
+            font_size: '28sp'
             bold: True
             color: c_red
             size_hint_y: None
-            height: '30dp'
-            opacity: 1 if app.coin_stock <= 0 else 0
+            height: '34dp'
+            opacity: 1 if app.coin_stock < app.min_required_coins else 0
 
         SoftButton:
             text: "แตะเพื่อเริ่มใช้งาน"
@@ -1228,7 +1244,8 @@ KV_CODE = f"""
             size_hint_y: None
             height: '100dp'
             radius: [50,]
-            bg_color: c_primary if app.coin_stock > 0 else (0.7, 0.7, 0.7, 1)
+            disabled: app.coin_stock < app.min_required_coins
+            bg_color: c_primary if app.coin_stock >= app.min_required_coins else (0.7, 0.7, 0.7, 1)
             on_release: root.start_process()
 
 <SelectAmountScreen>:
@@ -1240,18 +1257,31 @@ KV_CODE = f"""
         BoxLayout:
             size_hint_y: None
             height: '60dp'
+            spacing: dp(10)
             Label:
                 text: "เลือกจำนวนเงิน"
                 font_size: '32sp'
                 bold: True
+                size_hint_x: 0.45
                 halign: 'left'
+                valign: 'middle'
+                text_size: self.size
+            Label:
+                id: stock_hint_lbl
+                text: "เหรียญพร้อมจ่าย: " + str(app.coin_stock) + " เหรียญ"
+                font_size: '20sp'
+                bold: True
+                color: c_primary
+                size_hint_x: 0.37
+                halign: 'right'
+                valign: 'middle'
                 text_size: self.size
             AnchorLayout:
                 size_hint_x: None
-                width: '120dp'
+                width: '125dp'
                 anchor_x: 'right'
                 SoftButton:
-                    text: " ย้อนกลับ"
+                    text: "ย้อนกลับ"
                     bg_color: c_red
                     size_hint_y: None
                     height: '50dp'
@@ -1791,7 +1821,8 @@ c_gpio = None
 class WelcomeScreen(Screen):
     def start_process(self):
         app = App.get_running_app()
-        if app.coin_stock <= 0:
+        min_coins = get_min_selectable_coins()
+        if app.coin_stock < min_coins:
             return
 
         if check_internet_connection():
@@ -1802,16 +1833,74 @@ class WelcomeScreen(Screen):
 
 
 class SelectAmountScreen(Screen):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._price_buttons = []
+        self._stock_bind_uid = None
+
     def on_enter(self):
         load_config()
+        self._rebuild_price_buttons()
+        app = App.get_running_app()
+        if app and self._stock_bind_uid is None:
+            self._stock_bind_uid = app.fbind('coin_stock', self._on_live_stock_changed)
+
+    def on_leave(self):
+        app = App.get_running_app()
+        if app and self._stock_bind_uid is not None:
+            try:
+                app.unbind_uid('coin_stock', self._stock_bind_uid)
+            except Exception:
+                pass
+            self._stock_bind_uid = None
+
+    def _rebuild_price_buttons(self):
         grid = self.ids.grid_prices
         grid.clear_widgets()
+        self._price_buttons = []
+        app = App.get_running_app()
+        current_stock = int(app.coin_stock) if app else 0
+
         for amount in Config.SELECT_AMOUNT:
-            btn = SoftButton(text=f"{amount}\nบาท", font_size='26sp')
+            needed_coins = _calculate_coins_from_amount(str(amount))
+            btn = SoftButton(font_size='23sp')
             btn.bind(on_release=lambda x, a=amount: self.select_amount(a))
+            self._apply_button_stock_state(btn, amount, needed_coins, current_stock)
             grid.add_widget(btn)
+            self._price_buttons.append((btn, amount, needed_coins))
+
+    def _apply_button_stock_state(self, btn, amount, needed_coins, current_stock):
+        if needed_coins > 0 and current_stock >= needed_coins:
+            btn.text = f"{amount} บาท\n({needed_coins} เหรียญ)"
+            btn.bg_color = [0.2, 0.6, 0.85, 1]
+            btn.disabled = False
+            btn.opacity = 1.0
+        else:
+            btn.text = f"{amount} บาท\n(เหรียญไม่พอ)"
+            btn.bg_color = [0.66, 0.70, 0.75, 1]
+            btn.disabled = True
+            btn.opacity = 0.65
+
+    def _on_live_stock_changed(self, instance, new_stock):
+        st = int(new_stock)
+        for btn, amount, needed_coins in self._price_buttons:
+            self._apply_button_stock_state(btn, amount, needed_coins, st)
+        if st < get_min_selectable_coins() and self.manager and self.manager.current == 'select_amount':
+            self.manager.current = 'welcome'
 
     def select_amount(self, amount):
+        app = App.get_running_app()
+        current_stock = int(app.coin_stock) if app else 0
+        needed_coins = _calculate_coins_from_amount(str(amount))
+
+        if needed_coins <= 0 or current_stock < needed_coins:
+            self._rebuild_price_buttons()
+            self.manager.get_screen('error').set_error(
+                f"เหรียญในตู้ไม่เพียงพอสำหรับ {amount} บาท (เหลือ {current_stock} เหรียญ)"
+            )
+            self.manager.current = 'error'
+            return
+
         if check_internet_connection():
             payment_screen = self.manager.get_screen('payment')
             payment_screen.set_amount(amount)
@@ -1839,6 +1928,13 @@ class PaymentScreen(Screen):
         self.ids.qr_image.source = ''
         self.ids.qr_image.opacity = 0
         self.ids.timer_label.text = ""
+
+        app = App.get_running_app()
+        needed_coins = _calculate_coins_from_amount(str(self.amount_to_pay))
+        if app and int(app.coin_stock) < needed_coins:
+            self.fail_transaction("ขออภัย เหรียญในตู้ไม่เพียงพอสำหรับยอดนี้")
+            return
+
         self.ids.status_label.text = "กำลังสร้าง QR Code..."
         threading.Thread(target=self._call_payment_api, daemon=True).start()
 
@@ -2365,7 +2461,6 @@ class AdminDashboardScreen(Screen):
 
         root_box = BoxLayout(orientation='vertical', spacing=dp(10))
 
-        # 1. แถวหัวข้อ + ปุ่มรีเฟรช & ปุ่มรีเซ็ตเหรียญ
         top_bar = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(46), spacing=dp(10))
         lbl_title = Label(
             text=f"ภาพรวมการแลกเหรียญ ({summary['total_records']} รายการ)",
@@ -2402,7 +2497,6 @@ class AdminDashboardScreen(Screen):
         top_bar.add_widget(btn_reset)
         root_box.add_widget(top_bar)
 
-        # 2. การ์ดสรุปภาพรวม 3 ช่อง (ยอดเงินรวม / จ่ายไปกี่เหรียญ / เหรียญคงเหลือในตู้)
         cards_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(104), spacing=dp(12))
 
         total_baht = summary['total_baht']
@@ -2460,7 +2554,6 @@ class AdminDashboardScreen(Screen):
         cards_row.add_widget(card_stock)
         root_box.add_widget(cards_row)
 
-        # 3. หัวตารางรายการล่าสุด
         header_row = BoxLayout(
             orientation='horizontal',
             size_hint_y=None,
@@ -2498,7 +2591,6 @@ class AdminDashboardScreen(Screen):
 
         root_box.add_widget(header_row)
 
-        # 4. รายการประวัติแบบเลื่อนดูได้ (แนบ layout_manager ก่อนกำหนด rv.data เสมอ)
         if summary['rows']:
             rv = RecycleView(viewclass='HistoryItem', size_hint=(1, 1), do_scroll_x=False)
             rb = RecycleBoxLayout(
@@ -2608,10 +2700,8 @@ class AdminDashboardScreen(Screen):
             app.is_updating_stock = True
 
         try:
-            # 1. ล้างประวัติการทำรายการใน transactions.json
             clear_transaction_logs()
 
-            # 2. รีเซ็ตตัวนับเหรียญสะสม และเคลียร์สต็อกเหรียญเป็น 0 หากเลือก clear_stock
             global c_gpio
             if clear_stock:
                 if app:
@@ -2790,8 +2880,6 @@ class AdminDashboardScreen(Screen):
 
     def execute_stock_action(self, action):
         app = App.get_running_app()
-
-        # ล็อคการ Sync ไฟล์ชั่วคราว
         app.is_updating_stock = True
 
         try:
@@ -2816,7 +2904,6 @@ class AdminDashboardScreen(Screen):
             Clock.schedule_once(lambda dt: setattr(app, 'is_updating_stock', False), 1.5)
             return
 
-        # ซิงค์ค่าเข้า Memory ของ Hardware ทันที
         global c_gpio
         if c_gpio:
             if hasattr(c_gpio, 'set_coin_stock'):
@@ -2871,6 +2958,7 @@ class AdminDashboardScreen(Screen):
                 updated_amounts = self.amount_editor.get_amounts_data()
                 if updated_amounts:
                     APP_CONFIG["SELECT_AMOUNT"] = updated_amounts
+                    Config.SELECT_AMOUNT = updated_amounts
 
             save_system_config()
             self.show_alert("สำเร็จ", "บันทึกยอดเงินเรียบร้อยแล้ว!")
@@ -3039,17 +3127,18 @@ class CoinMachineApp(App):
     SERAIL_ID = StringProperty(Config.SERAIL_ID)
     config = APP_CONFIG
     coin_stock = NumericProperty(0)
+    min_required_coins = NumericProperty(2)
     GET_IP = StringProperty(get_ip())
     APP_VERSION = StringProperty(APP_VERSION)
 
     last_transaction_ref = StringProperty("")
     last_transaction_amount = StringProperty("")
 
-    # ตัวแปรสถานะเพื่อล็อคไม่ให้อ่านไฟล์ซ้อนทับขณะกำลังกดปุ่มอัปเดต
     is_updating_stock = BooleanProperty(False)
 
     def build(self):
         load_config()
+        self.min_required_coins = get_min_selectable_coins()
         global mqtt_client, c_gpio
         mqtt_client = setup_mqtt()
         if mqtt_client:
