@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 # app.py
-# Hybride Version
+# Hybrid Version (Updated History Overview, Accurate Transaction Aggregation & Coin Reset)
 
 APP_VERSION = "5.7.3"
 import os
@@ -9,21 +9,30 @@ import platform
 import subprocess
 import socket
 import json
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 import pytz
 import requests
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 from kivy.config import Config
 
 # Graphics Config
 Config.set('graphics', 'width', '1024')
-Config.set('graphics', 'height', '600') 
-Config.set('graphics', 'fullscreen', 'auto') 
+Config.set('graphics', 'height', '600')
+Config.set('graphics', 'fullscreen', 'auto')
 Config.set('graphics', 'show_cursor', '0')
 Config.set('graphics', 'resizable', '1')
 Config.set('input', 'mouse', 'mouse,multitouch_on_demand')
 Config.write()
+
 # Kivy Imports
 os.environ['KIVY_NO_CONSOLELOG'] = '1'
 import kivy
@@ -40,27 +49,28 @@ from kivy.uix.gridlayout import GridLayout
 from kivy.uix.anchorlayout import AnchorLayout
 from kivy.uix.recycleview import RecycleView
 from kivy.uix.recycleview.views import RecycleDataViewBehavior
+from kivy.uix.recycleboxlayout import RecycleBoxLayout
 from kivy.uix.label import Label
 from kivy.uix.button import Button
 from kivy.uix.popup import Popup
 from kivy.uix.widget import Widget
 from kivy.metrics import dp
 from kivy.graphics.transformation import Matrix
-from kivy.graphics import Color, RoundedRectangle, Line, BoxShadow, Ellipse
+from kivy.graphics import Color, RoundedRectangle, Rectangle, Line, BoxShadow, Ellipse
 from kivy.animation import Animation
-from kivy.factory import Factory 
+from kivy.factory import Factory
 from kivy.uix.textinput import TextInput
 from kivy.uix.scrollview import ScrollView
 
 # Hardware & Network Imports
-from gpiozero.pins.lgpio import LGPIOFactory 
+from gpiozero.pins.lgpio import LGPIOFactory
 import paho.mqtt.client as mqtt
 
 # =============================================================================
 # 1. SYSTEM & CONFIGURATION
 # =============================================================================
 
-APP_BASE_PATH = '/home/pi5/application'
+APP_BASE_PATH = os.environ.get('COIN_APP_BASE_PATH', '/home/pi5/application')
 bangkok_tz = pytz.timezone('Asia/Bangkok')
 
 if platform.system() == 'Linux':
@@ -77,44 +87,101 @@ if os.path.exists(THAI_FONT_FILE):
 else:
     APP_FONT = 'Roboto'
 
+
 def get_raspberry_serial_number():
     try:
         with open('/sys/firmware/devicetree/base/serial-number', 'r') as f:
-            return f.read().strip().replace('\u0000', '')
+            serial = f.read().strip().replace('\u0000', '')
+            if serial:
+                return serial
     except Exception:
-        try:
-            with open('/proc/cpuinfo', 'r') as f:
-                for line in f:
-                    if line.startswith('Serial'):
-                        return line.split(':')[1].strip()
-        except:
-            return "unknown_device"
+        pass
+    try:
+        with open('/proc/cpuinfo', 'r') as f:
+            for line in f:
+                if line.startswith('Serial'):
+                    serial = line.split(':')[1].strip()
+                    if serial:
+                        return serial
+    except Exception:
+        pass
+    return "unknown_device"
+
 
 def get_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(0)
     try:
         s.connect(('10.254.254.254', 1))
-        IP = s.getsockname()[0]
+        ip_addr = s.getsockname()[0]
     except Exception:
-        IP = '127.0.0.1' 
+        ip_addr = '127.0.0.1'
     finally:
         s.close()
-    return IP
+    return ip_addr
+
+
+@contextmanager
+def cross_process_file_lock(lock_path):
+    if fcntl is None:
+        yield
+        return
+    lock_dir = os.path.dirname(lock_path)
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        try:
+            os.fchmod(fd, 0o666)
+        except Exception:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_json(target_path, data):
+    target_dir = os.path.dirname(target_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=target_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(tmp_path, 0o666)
+        except Exception:
+            pass
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        raise
+
 
 # --- Config Class ---
 class Config:
     SYSTEM_CONFIG_FILE = os.path.join(APP_BASE_PATH, 'config.json')
     COIN_STATE_FILE = os.path.join(APP_BASE_PATH, 'config_coin.json')
     TRANSACTION_LOG_FILE = os.path.join(APP_BASE_PATH, 'transactions.json')
+    COIN_LOCK_FILE = os.path.join(APP_BASE_PATH, '.coin_state.lock')
+    TXN_LOCK_FILE = os.path.join(APP_BASE_PATH, '.transactions.lock')
     SERAIL_ID = get_raspberry_serial_number() or "unknown_device"
-    
+
     # Default values (จะถูกโหลดทับด้วย load_config ถอยหลังกลับไปหา JSON)
     PAYMENT_API_BASE = "http://141.98.19.212:5560/api-pay"
     API_KEY = "F8C04-06726831FD"
     USERNAME = SERAIL_ID
     PASSWORD = "242424"
-    
+
     MQTT_BROKER = '141.98.19.212'
     MQTT_PORT = 1883
     MQTT_CLIENT_ID = f"coin_machine_client_{SERAIL_ID}"
@@ -123,9 +190,10 @@ class Config:
     MQTT_TOPIC_LOGS = f"coin_machine/{SERAIL_ID}/logs"
     MQTT_TOPIC_RESPONSE = f"coin_machine/{SERAIL_ID}/response"
     MQTT_TOPIC_COMMAND = f"coin_machine/{SERAIL_ID}/command"
-    
-    SELECT_AMOUNT = [20,40,50,60,70,80,90,100,120,130,140,150]
+
+    SELECT_AMOUNT = [20, 40, 50, 60, 70, 80, 90, 100, 120, 130, 140, 150]
     payment_timeout_seconds = 120
+
 
 # Global Config Dictionary for UI binding
 APP_CONFIG = {
@@ -145,69 +213,277 @@ APP_CONFIG = {
     "RELAY_MAX_ACTIVE_TIME": 5
 }
 
+
 # --- Utils ---
 def check_internet_connection(host="8.8.8.8", port=53, timeout=1):
     try:
         socket.setdefaulttimeout(timeout)
-        socket.socket(socket.AF_INET, socket.SOCK_STREAM).connect((host, port))
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.connect((host, port))
+        finally:
+            s.close()
         return True
     except (socket.error, OSError):
         return False
 
+
 def _calculate_coins_from_amount(amount_string: str) -> int:
     try:
         main_amount = int(float(amount_string))
-        return main_amount // APP_CONFIG["coin_per_baht_ratio"]
-    except:
+        return main_amount // max(1, int(APP_CONFIG["coin_per_baht_ratio"]))
+    except Exception:
         return 0
 
-def log_transaction(data):
-    logs = []
-    if os.path.exists(Config.TRANSACTION_LOG_FILE):
-        try:
+
+def read_transaction_logs():
+    if not os.path.exists(Config.TRANSACTION_LOG_FILE):
+        return []
+    try:
+        with cross_process_file_lock(Config.TXN_LOCK_FILE):
             with open(Config.TRANSACTION_LOG_FILE, 'r', encoding='utf-8') as f:
                 logs = json.load(f)
-            if not isinstance(logs, list): logs = []
-        except: logs = []
-    
-    log_entry = data.copy()
-    log_entry['timestamp'] = datetime.now(bangkok_tz).isoformat().split('.')[0]
-    log_entry['type'] = 'qr_payment'
-    
-    logs.append(log_entry)
-    if len(logs) > 500: logs = logs[-500:]
+        return logs if isinstance(logs, list) else []
+    except Exception as e:
+        print(f"[App] Error reading transactions.json: {e}")
+        return []
 
-    with open(Config.TRANSACTION_LOG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(logs, f, indent=4, ensure_ascii=False)
+
+def log_transaction(data):
+    try:
+        with cross_process_file_lock(Config.TXN_LOCK_FILE):
+            logs = []
+            if os.path.exists(Config.TRANSACTION_LOG_FILE):
+                try:
+                    with open(Config.TRANSACTION_LOG_FILE, 'r', encoding='utf-8') as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, list):
+                        logs = loaded
+                except Exception:
+                    logs = []
+
+            log_entry = data.copy()
+            log_entry['timestamp'] = datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S')
+            log_entry['type'] = 'qr_payment'
+
+            logs.append(log_entry)
+            if len(logs) > 500:
+                logs = logs[-500:]
+
+            atomic_write_json(Config.TRANSACTION_LOG_FILE, logs)
+    except Exception as e:
+        print(f"[App] Error writing transactions.json: {e}")
+
+
+def clear_transaction_logs():
+    with cross_process_file_lock(Config.TXN_LOCK_FILE):
+        atomic_write_json(Config.TRANSACTION_LOG_FILE, [])
+
+
+def summarize_transactions(raw_logs):
+    """
+    คำนวณภาพรวมยอดเงินแลกทั้งหมด (แยกเงินสด / สแกน QR), จำนวนเหรียญที่จ่ายออกจริงทั้งหมด
+    และแปลงข้อมูลเป็นรายการสำหรับแสดงผลในหน้าประวัติโดยไม่เกิด TypeError/ValueError ใน Kivy RecycleView
+    """
+    if not isinstance(raw_logs, list):
+        raw_logs = []
+
+    # ป้องกันการนับเหรียญซ้ำจากไฟล์ Log รุ่นเก่า (กรณีแยกบรรทัด qr_payment กับ dispense ที่ใช้ refId เดียวกัน)
+    qr_entries_by_ref = {}
+    for entry in raw_logs:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('type') == 'qr_payment':
+            ref = str(entry.get('refId') or entry.get('transaction_id') or '').strip()
+            if ref and ref not in ('Payment', 'Biller', 'Admin', 'Workplace'):
+                qr_entries_by_ref[ref] = entry
+
+    merged_logs = []
+    for entry in raw_logs:
+        if not isinstance(entry, dict):
+            continue
+        txn_type = str(entry.get('type', '')).strip()
+        comment_ref = str(entry.get('comment', '')).strip()
+        try:
+            raw_amt = float(entry.get('amount', 0) or 0)
+        except (TypeError, ValueError):
+            raw_amt = 0.0
+
+        # หากเป็นรายการ dispense จากโค้ดรุ่นเก่าที่ตามหลัง qr_payment ด้วย refId เดียวกันและ amount=0 ให้ยุบรวมกัน
+        if (
+            txn_type == 'dispense'
+            and raw_amt == 0
+            and comment_ref
+            and comment_ref in qr_entries_by_ref
+        ):
+            target_qr = qr_entries_by_ref[comment_ref]
+            if 'coins_dispensed' not in target_qr:
+                disp = entry.get('coins_dispensed', entry.get('coins', 0))
+                target_qr['_legacy_dispensed'] = disp
+                target_qr['_legacy_status'] = entry.get('status', target_qr.get('status', 'success'))
+            continue
+
+        merged_logs.append(entry)
+
+    total_baht = 0.0
+    cash_baht = 0.0
+    qr_baht = 0.0
+    total_coins = 0
+    customer_coins = 0
+    admin_coins = 0
+    success_count = 0
+    error_count = 0
+    shortage_coins = 0
+    rv_rows = []
+
+    # เรียงจากรายการล่าสุดขึ้นบนสุด
+    for idx, item in enumerate(reversed(merged_logs)):
+        ts_raw = str(item.get('timestamp') or item.get('datetime') or item.get('log_timestamp') or '-')
+        time_str = ts_raw.replace('T', ' ')[:19]
+
+        txn_type = str(item.get('type', 'dispense')).strip()
+        source = str(item.get('source', '')).strip().lower()
+        comment = str(item.get('comment', '')).strip()
+        error_msg = str(item.get('error_msg', '')).strip()
+        status = str(item.get('status', item.get('_legacy_status', 'success'))).strip().lower()
+
+        try:
+            amt = float(item.get('amount', item.get('credit', item.get('insert_money', 0))) or 0)
+        except (TypeError, ValueError):
+            amt = 0.0
+
+        # ดึงจำนวนเหรียญที่จ่ายออกจริงเป็นหลัก (รองรับกรณีเหรียญหมดกลางคัน)
+        if '_legacy_dispensed' in item:
+            raw_coins = item.get('_legacy_dispensed', 0)
+        elif 'coins_dispensed' in item:
+            raw_coins = item.get('coins_dispensed', 0)
+        elif 'coins_dispensed_actual' in item:
+            raw_coins = item.get('coins_dispensed_actual', 0)
+        else:
+            raw_coins = item.get('coins', item.get('dispense', 0))
+
+        try:
+            coins_out = max(0, int(float(raw_coins or 0)))
+        except (TypeError, ValueError):
+            coins_out = 0
+
+        try:
+            coins_target = max(0, int(float(item.get('coins_target', coins_out) or 0)))
+        except (TypeError, ValueError):
+            coins_target = coins_out
+
+        is_over_dispense = (error_msg == 'over_dispense') or (source == 'over_dispense')
+        is_biller_glitch = (txn_type == 'biller_error') or (error_msg == 'invalid_bill_pulses')
+        is_admin = (source in ('admin', 'workplace')) or (comment in ('Admin', 'Workplace'))
+        is_qr = (txn_type == 'qr_payment') or (source == 'qr_payment')
+
+        # สะสมยอดเงินและจำนวนเหรียญ
+        total_coins += coins_out
+        if is_admin:
+            admin_coins += coins_out
+        else:
+            customer_coins += coins_out
+            if not is_over_dispense and not is_biller_glitch and amt > 0:
+                total_baht += amt
+                if is_qr:
+                    qr_baht += amt
+                else:
+                    cash_baht += amt
+
+        if status == 'success' and not is_over_dispense and not is_biller_glitch:
+            success_count += 1
+        else:
+            error_count += 1
+            if not is_over_dispense and not is_biller_glitch and coins_target > coins_out:
+                shortage_coins += (coins_target - coins_out)
+
+        # กำหนดป้ายช่องทาง สี และข้อความรายละเอียดสำหรับแต่ละแถว
+        if is_over_dispense:
+            badge_text = "เหรียญเกิน"
+            badge_color = [0.85, 0.35, 0.35, 1]
+            detail_text = "เหรียญไหลเกิน 1 เหรียญ"
+        elif is_biller_glitch:
+            badge_text = "พัลส์ผิดพลาด"
+            badge_color = [0.85, 0.35, 0.35, 1]
+            pulses = item.get('bill_pulses', '-')
+            detail_text = f"สัญญาณธนบัตรผิดปกติ ({pulses} พัลส์)"
+        elif is_admin:
+            badge_text = "แอดมิน/เทสต์"
+            badge_color = [0.55, 0.38, 0.78, 1] if status == 'success' else [0.85, 0.35, 0.35, 1]
+            detail_text = f"สั่งจ่ายเหรียญ ({comment or 'Admin'})"
+        elif is_qr:
+            badge_text = "สแกน QR"
+            badge_color = [0.20, 0.60, 0.85, 1] if status == 'success' else [0.85, 0.35, 0.35, 1]
+            ref_txt = str(item.get('refId') or comment or 'PromptPay')
+            detail_text = f"สำเร็จ ({ref_txt[:14]})" if status == 'success' else f"จ่ายไม่ครบ ({coins_out}/{coins_target})"
+        else:
+            badge_text = "เงินสด"
+            badge_color = [0.92, 0.55, 0.15, 1] if status == 'success' else [0.85, 0.35, 0.35, 1]
+            detail_text = "รับธนบัตรสำเร็จ" if status == 'success' else f"จ่ายไม่ครบ ({coins_out}/{coins_target})"
+
+        if amt == int(amt):
+            amount_str = f"{int(amt):,} บ."
+        else:
+            amount_str = f"{amt:,.2f} บ."
+
+        if status != 'success' and coins_target > 0 and not is_over_dispense and not is_biller_glitch:
+            coins_str = f"{coins_out:,}/{coins_target:,} เหรียญ"
+        else:
+            coins_str = f"{coins_out:,} เหรียญ"
+
+        rv_rows.append({
+            "row_index": idx,
+            "time_text": time_str,
+            "badge_text": badge_text,
+            "detail_text": detail_text,
+            "amount_text": amount_str,
+            "coins_text": coins_str,
+            "status_color": badge_color,
+        })
+
+    return {
+        "total_baht": total_baht,
+        "cash_baht": cash_baht,
+        "qr_baht": qr_baht,
+        "total_coins": total_coins,
+        "customer_coins": customer_coins,
+        "admin_coins": admin_coins,
+        "success_count": success_count,
+        "error_count": error_count,
+        "shortage_coins": shortage_coins,
+        "total_records": len(rv_rows),
+        "rows": rv_rows,
+    }
+
 
 def load_config():
     global APP_CONFIG
-    
+
     if os.path.exists(Config.SYSTEM_CONFIG_FILE):
         try:
             with open(Config.SYSTEM_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 sys_data = json.load(f)
-                
+
                 app_data = sys_data.get('app', {})
                 Config.PASSWORD = app_data.get('admin_password', Config.PASSWORD)
-                
+
                 mqtt_data = sys_data.get('mqtt', {})
                 Config.MQTT_BROKER = mqtt_data.get('broker', Config.MQTT_BROKER)
                 Config.MQTT_PORT = mqtt_data.get('port', Config.MQTT_PORT)
-                
+
                 pay_data = sys_data.get('payment', {})
                 Config.PAYMENT_API_BASE = pay_data.get('api_base', Config.PAYMENT_API_BASE)
                 Config.API_KEY = pay_data.get('api_key', Config.API_KEY)
                 Config.payment_timeout_seconds = pay_data.get('timeout_seconds', Config.payment_timeout_seconds)
-                
+
                 Config.SELECT_AMOUNT = sys_data.get('SELECT_AMOUNT', Config.SELECT_AMOUNT)
-                
+
                 ui_data = sys_data.get('ui', {})
                 APP_CONFIG["background_color"] = ui_data.get('background_color', APP_CONFIG["background_color"])
                 APP_CONFIG["show_setting_button"] = ui_data.get('show_setting_button', APP_CONFIG["show_setting_button"])
                 APP_CONFIG["contact_title"] = ui_data.get('contact_title', APP_CONFIG["contact_title"])
                 APP_CONFIG["contact_text"] = ui_data.get('contact_text', APP_CONFIG["contact_text"])
-                
+
                 APP_CONFIG["api_key"] = Config.API_KEY
                 APP_CONFIG["admin_password"] = Config.PASSWORD
                 APP_CONFIG["coin_per_baht_ratio"] = sys_data.get('coin_per_baht_ratio', APP_CONFIG["coin_per_baht_ratio"])
@@ -216,7 +492,7 @@ def load_config():
                 APP_CONFIG["BILL_PULSE_MAPPING"] = sys_data.get('BILL_PULSE_MAPPING', APP_CONFIG["BILL_PULSE_MAPPING"])
                 APP_CONFIG["BILL_PULSE_TIMEOUT"] = sys_data.get('BILL_PULSE_TIMEOUT', APP_CONFIG["BILL_PULSE_TIMEOUT"])
                 APP_CONFIG["RELAY_MAX_ACTIVE_TIME"] = sys_data.get('RELAY_MAX_ACTIVE_TIME', APP_CONFIG["RELAY_MAX_ACTIVE_TIME"])
-                
+
         except Exception as e:
             print(f"[App] Error loading config.json: {e}")
     else:
@@ -225,16 +501,20 @@ def load_config():
     app = App.get_running_app()
     if os.path.exists(Config.COIN_STATE_FILE):
         try:
-            with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
-                coin_data = json.load(f)
-                if app:
-                    app.coin_stock = coin_data.get('coin_stock', 0)
+            with cross_process_file_lock(Config.COIN_LOCK_FILE):
+                with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                    coin_data = json.load(f)
+            if app and isinstance(coin_data, dict):
+                app.coin_stock = int(coin_data.get('coin_stock', 0))
         except Exception as e:
             print(f"[App] Error loading config_coin.json: {e}")
-            if app: app.coin_stock = 0
+            if app:
+                app.coin_stock = 0
     else:
-        if app: app.coin_stock = 0
+        if app:
+            app.coin_stock = 0
         save_coin_state()
+
 
 def save_system_config():
     if not os.path.exists(Config.SYSTEM_CONFIG_FILE):
@@ -254,30 +534,32 @@ def save_system_config():
         try:
             with open(Config.SYSTEM_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 sys_data = json.load(f)
-        except:
+        except Exception:
             sys_data = {}
-        
-        if "app" not in sys_data: sys_data["app"] = {}
+
+        if "app" not in sys_data:
+            sys_data["app"] = {}
         sys_data["app"]["admin_password"] = APP_CONFIG.get("admin_password", "242424")
-        
-        if "payment" not in sys_data: sys_data["payment"] = {}
+
+        if "payment" not in sys_data:
+            sys_data["payment"] = {}
         sys_data["payment"]["api_key"] = APP_CONFIG.get("api_key", "F8C04-06726831FD")
-        
+
         sys_data["coin_per_baht_ratio"] = APP_CONFIG.get("coin_per_baht_ratio", 10)
         sys_data["SELECT_AMOUNT"] = APP_CONFIG.get("SELECT_AMOUNT", Config.SELECT_AMOUNT)
 
     try:
-        with open(Config.SYSTEM_CONFIG_FILE, 'w', encoding='utf-8') as f:
-            json.dump(sys_data, f, indent=4, ensure_ascii=False)
+        atomic_write_json(Config.SYSTEM_CONFIG_FILE, sys_data)
     except Exception as e:
         print(f"[App] Error saving config.json: {e}")
 
-def save_coin_state(raise_error=False):
+
+def save_coin_state(raise_error=False, reset_counters=False):
     app = App.get_running_app()
-    stock = app.coin_stock if app else 0
-    
+    stock = max(0, int(app.coin_stock)) if app else 0
+
     coin_data = {
-        "datetime": str(datetime.now(bangkok_tz)).split('.')[0],
+        "datetime": datetime.now(bangkok_tz).strftime('%Y-%m-%d %H:%M:%S'),
         "status": True,
         "active": True,
         "error": 0,
@@ -286,41 +568,55 @@ def save_coin_state(raise_error=False):
         "bill_pulse_count": 0,
         "coins_dispensed_count": 0
     }
-    if os.path.exists(Config.COIN_STATE_FILE):
-        try:
-            with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
-                old_data = json.load(f)
-                old_data["coin_stock"] = stock
-                old_data["datetime"] = coin_data["datetime"]
-                coin_data = old_data
-        except:
-            pass
-            
     try:
-        with open(Config.COIN_STATE_FILE, 'w', encoding='utf-8') as f:
-            json.dump(coin_data, f, indent=4, ensure_ascii=False)
+        with cross_process_file_lock(Config.COIN_LOCK_FILE):
+            if os.path.exists(Config.COIN_STATE_FILE):
+                try:
+                    with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                        old_data = json.load(f)
+                    if isinstance(old_data, dict):
+                        old_data["coin_stock"] = stock
+                        old_data["datetime"] = coin_data["datetime"]
+                        if reset_counters:
+                            old_data["error"] = 0
+                            old_data["current_credit"] = 0.0
+                            old_data["bill_pulse_count"] = 0
+                            old_data["coins_dispensed_count"] = 0
+                        coin_data = old_data
+                except Exception:
+                    pass
+
+            atomic_write_json(Config.COIN_STATE_FILE, coin_data)
     except Exception as e:
         print(f"[App] Error saving config_coin.json: {e}")
-        # ถ้าสั่งให้ฟ้อง Error ก็เด้ง Exception ออกไปให้ UI รู้
         if raise_error:
             raise e
+
 
 def save_config():
     save_system_config()
     save_coin_state()
 
+
 # --- MQTT Setup ---
 mqtt_client = None
 import coin_dispenser
 
+
 def on_connect(client, userdata, flags, rc):
-    if rc == 0: print("[MQTT] Connected successfully!")
+    if rc == 0:
+        print("[MQTT] Connected successfully!")
+
 
 def setup_mqtt():
     global mqtt_client
-    if Config.SERAIL_ID == "unknown_device": return None
+    if Config.SERAIL_ID == "unknown_device":
+        return None
     try:
-        client = mqtt.Client(client_id=Config.MQTT_CLIENT_ID, clean_session=True)
+        try:
+            client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=Config.MQTT_CLIENT_ID, clean_session=True)
+        except AttributeError:
+            client = mqtt.Client(client_id=Config.MQTT_CLIENT_ID, clean_session=True)
         client.on_connect = on_connect
         client.connect_async(Config.MQTT_BROKER, Config.MQTT_PORT, 60)
         return client
@@ -328,12 +624,15 @@ def setup_mqtt():
         print(f"[MQTT] Error: {e}")
         return None
 
+
 def publish_mqtt_message(topic, payload):
     if mqtt_client and mqtt_client.is_connected():
         try:
             payload_str = json.dumps(payload, ensure_ascii=False)
             mqtt_client.publish(topic, payload_str, qos=1)
-        except: pass
+        except Exception:
+            pass
+
 
 # =============================================================================
 # 2. CUSTOM WIDGETS & DEBOUNCE LOGIC
@@ -341,7 +640,7 @@ def publish_mqtt_message(topic, payload):
 
 class DebounceMixin:
     _last_touch_time = 0
-    DEBOUNCE_DELAY = 0.3 
+    DEBOUNCE_DELAY = 0.3
 
     def check_debounce(self):
         current_time = time.time()
@@ -350,8 +649,10 @@ class DebounceMixin:
         self._last_touch_time = current_time
         return True
 
+
 class Card(BoxLayout):
     pass
+
 
 class SafeButton(Button, DebounceMixin):
     def on_touch_down(self, touch):
@@ -360,75 +661,86 @@ class SafeButton(Button, DebounceMixin):
                 return True
         return super().on_touch_down(touch)
 
+
 class SoftButton(ButtonBehavior, BoxLayout, DebounceMixin):
     text = StringProperty("")
-    bg_color = ListProperty([0.2, 0.6, 0.85, 1]) 
-    radius = ListProperty([20,])
+    bg_color = ListProperty([0.2, 0.6, 0.85, 1])
+    radius = ListProperty([20, ])
     font_size = NumericProperty('20sp')
 
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):
             if not self.check_debounce():
-                return True 
+                return True
         return super().on_touch_down(touch)
 
     def on_press(self):
         Animation(opacity=0.7, duration=0.1).start(self)
+
     def on_release(self):
         Animation(opacity=1, duration=0.1).start(self)
+
 
 class CircleButton(ButtonBehavior, BoxLayout, DebounceMixin):
     text = StringProperty("")
     bg_color = ListProperty([0.2, 0.6, 0.85, 1])
     scale = NumericProperty(1.0)
-    
+
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):
             if not self.check_debounce():
-                return True 
+                return True
         return super().on_touch_down(touch)
 
     def on_press(self):
         Animation(scale=0.9, duration=0.05).start(self)
+
     def on_release(self):
         Animation(scale=1.0, duration=0.05).start(self)
 
+
+class StatCard(BoxLayout):
+    title_text = StringProperty("")
+    value_text = StringProperty("")
+    sub_text = StringProperty("")
+    bg_color = ListProperty([0.93, 0.97, 0.99, 1])
+    accent_color = ListProperty([0.2, 0.6, 0.85, 1])
+
+
 class HistoryItem(RecycleDataViewBehavior, BoxLayout):
-    time = StringProperty("")
-    amount = StringProperty("")
-    source_type = StringProperty("")
+    row_index = NumericProperty(0)
+    time_text = StringProperty("")
+    badge_text = StringProperty("")
+    detail_text = StringProperty("")
+    amount_text = StringProperty("")
+    coins_text = StringProperty("")
     status_color = ListProperty([0.3, 0.75, 0.45, 1])
-    index = None
 
     def refresh_view_attrs(self, rv, index, data):
-        self.index = index
-        ts = data.get('timestamp') or data.get('log_timestamp', '')
-        self.time = ts.replace('T', ' ')[:16] 
-        self.amount = str(data.get('amount', '0'))
-        txn_type = data.get('type', 'qr_payment')
-        if txn_type == 'dispense':
-            self.source_type = "CASH"
-            self.status_color = [0.9, 0.6, 0.2, 1] 
-        else:
-            self.source_type = "QR"
-            self.status_color = [0.2, 0.6, 0.85, 1] 
+        safe_data = {
+            "row_index": int(data.get("row_index", index)),
+            "time_text": str(data.get("time_text", "")),
+            "badge_text": str(data.get("badge_text", "")),
+            "detail_text": str(data.get("detail_text", "")),
+            "amount_text": str(data.get("amount_text", "")),
+            "coins_text": str(data.get("coins_text", "")),
+            "status_color": list(data.get("status_color", [0.3, 0.75, 0.45, 1])),
+        }
+        return super(HistoryItem, self).refresh_view_attrs(rv, index, safe_data)
 
-        status = data.get('status', 'success')
-        if status != 'success':
-             self.status_color = [0.9, 0.35, 0.35, 1] 
-
-        return super(HistoryItem, self).refresh_view_attrs(rv, index, data)
 
 class WifiItem(RecycleDataViewBehavior, BoxLayout, DebounceMixin):
     ssid = StringProperty("")
     signal = StringProperty("")
     index = None
-    
+
     def refresh_view_attrs(self, rv, index, data):
         self.index = index
-        self.ssid = data.get('ssid', 'Unknown')
-        self.signal = str(data.get('signal', 0)) + "%"
-        return super(WifiItem, self).refresh_view_attrs(rv, index, data)
+        safe_data = {
+            "ssid": str(data.get('ssid', 'Unknown')),
+            "signal": str(data.get('signal', 0)) + "%",
+        }
+        return super(WifiItem, self).refresh_view_attrs(rv, index, safe_data)
 
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):
@@ -440,12 +752,15 @@ class WifiItem(RecycleDataViewBehavior, BoxLayout, DebounceMixin):
             return True
         return super(WifiItem, self).on_touch_down(touch)
 
+
 Factory.register('Card', cls=Card)
 Factory.register('SoftButton', cls=SoftButton)
 Factory.register('CircleButton', cls=CircleButton)
+Factory.register('StatCard', cls=StatCard)
 Factory.register('HistoryItem', cls=HistoryItem)
 Factory.register('WifiItem', cls=WifiItem)
 Factory.register('SafeButton', cls=SafeButton)
+
 
 # =============================================================================
 # 3. KV DESIGN
@@ -458,23 +773,23 @@ class SelectAmountEditor(BoxLayout):
         self.spacing = dp(15)
         self.padding = [dp(10), dp(10), dp(10), 0]
         self.size_hint_y = 1
-        
+
         header = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(30))
         header.add_widget(Label(text="ตั้งค่าปุ่มราคาหน้าตู้ (SELECT AMOUNT)", font_size='24sp', bold=True, color=[0.1, 0.4, 0.8, 1], halign='left', text_size=(None, None)))
-        
-        btn_add = SoftButton(text='+ เพิ่มราคา' ,size_hint_x=None, width=dp(160), bg_color=[0.9, 0.35, 0.35, 1], font_size='20sp', radius=[15])
+
+        btn_add = SoftButton(text='+ เพิ่มราคา', size_hint_x=None, width=dp(160), bg_color=[0.9, 0.35, 0.35, 1], font_size='20sp', radius=[15])
         btn_add.bind(on_release=self.add_new_row)
         header.add_widget(btn_add)
         self.add_widget(header)
-        
+
         self.scroll = ScrollView(size_hint=(1, 1), do_scroll_x=False)
         self.list_layout = GridLayout(cols=1, spacing=dp(10), size_hint_y=None)
         self.list_layout.bind(minimum_height=self.list_layout.setter('height'))
         self.list_layout.padding = [dp(5), dp(5)]
-        
+
         self.scroll.add_widget(self.list_layout)
         self.add_widget(self.scroll)
-        
+
         self.load_data()
 
     def load_data(self):
@@ -497,6 +812,7 @@ class SelectAmountEditor(BoxLayout):
                 new_amounts.append(int(val))
         return sorted(list(set(new_amounts)))
 
+
 class NumpadPopup(Popup):
     def __init__(self, target_widget, **kwargs):
         super().__init__(**kwargs)
@@ -505,53 +821,53 @@ class NumpadPopup(Popup):
         self.title_align = 'center'
         self.title_size = '24sp'
         self.size_hint = (0.5, 0.85)
-        self.target_widget = target_widget 
+        self.target_widget = target_widget
         self.background_color = [0, 0, 0, 0.85]
         self.separator_color = [0.2, 0.6, 0.85, 1]
-        
+
         layout = BoxLayout(orientation='vertical', spacing=dp(15), padding=dp(15))
-        
+
         display_box = BoxLayout(size_hint_y=0.25)
         with display_box.canvas.before:
             Color(0.95, 0.95, 0.95, 1)
             self.rect = RoundedRectangle(pos=display_box.pos, size=display_box.size, radius=[15])
         display_box.bind(pos=self.update_rect, size=self.update_rect)
-        
+
         self.display_label = Label(text=self.target_widget.text, font_size='60sp', bold=True, color=[0.1, 0.4, 0.8, 1])
         display_box.add_widget(self.display_label)
         layout.add_widget(display_box)
-        
+
         grid = GridLayout(cols=3, spacing=dp(10), size_hint_y=0.55)
-        
+
         for i in range(1, 10):
             btn = SoftButton(text=str(i), bg_color=[0.3, 0.4, 0.5, 1], font_size='36sp', radius=[15])
             btn.bind(on_release=lambda x, num=str(i): self.add_digit(num))
             grid.add_widget(btn)
-        
+
         btn_clear = SoftButton(text='C', bg_color=[0.9, 0.35, 0.35, 1], font_size='36sp', radius=[15])
         btn_clear.bind(on_release=lambda x: self.clear_display())
         grid.add_widget(btn_clear)
-        
+
         btn_0 = SoftButton(text='0', bg_color=[0.3, 0.4, 0.5, 1], font_size='36sp', radius=[15])
         btn_0.bind(on_release=lambda x: self.add_digit('0'))
         grid.add_widget(btn_0)
-        
+
         btn_del = SoftButton(text='<-', bg_color=[0.9, 0.6, 0.2, 1], font_size='36sp', radius=[15])
         btn_del.bind(on_release=lambda x: self.del_digit())
         grid.add_widget(btn_del)
-        
+
         layout.add_widget(grid)
-        
+
         action_layout = BoxLayout(size_hint_y=0.2, spacing=dp(15))
         btn_cancel = SoftButton(text='ยกเลิก', bg_color=[0.6, 0.6, 0.6, 1], font_size='26sp', radius=[15])
         btn_cancel.bind(on_release=self.dismiss)
-        
+
         btn_ok = SoftButton(text='ตกลง', bg_color=[0.3, 0.75, 0.45, 1], font_size='26sp', radius=[15])
         btn_ok.bind(on_release=self.confirm)
-        
+
         action_layout.add_widget(btn_cancel)
         action_layout.add_widget(btn_ok)
-        
+
         layout.add_widget(action_layout)
         self.content = layout
 
@@ -576,17 +892,18 @@ class NumpadPopup(Popup):
             self.target_widget.text = self.display_label.text.strip()
         self.dismiss()
 
+
 class SelectAmountRow(BoxLayout):
     def __init__(self, amount_val, remove_callback, **kwargs):
         super().__init__(**kwargs)
         self.orientation = 'horizontal'
         self.size_hint_y = None
-        self.height = dp(80) 
+        self.height = dp(80)
         self.spacing = dp(20)
         self.padding = [dp(20), dp(10), dp(20), dp(10)]
 
         with self.canvas.before:
-            Color(0.95, 0.95, 0.95, 1) 
+            Color(0.95, 0.95, 0.95, 1)
             self.rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[15])
         self.bind(pos=self.update_rect, size=self.update_rect)
 
@@ -596,11 +913,11 @@ class SelectAmountRow(BoxLayout):
         )
         self.amount_input.bind(on_release=self.open_numpad)
         self.add_widget(self.amount_input)
-        
+
         self.add_widget(Label(text="บาท", font_size='26sp', size_hint_x=0.2, color=[0.2, 0.2, 0.2, 1], bold=True))
-        
+
         btn_remove = SoftButton(
-            text="ลบ", bg_color=[0.9, 0.35, 0.35, 1], 
+            text="ลบ", bg_color=[0.9, 0.35, 0.35, 1],
             size_hint_x=0.3, font_size='22sp', radius=[15]
         )
         btn_remove.bind(on_release=lambda x: remove_callback(self))
@@ -609,7 +926,7 @@ class SelectAmountRow(BoxLayout):
     def update_rect(self, instance, value):
         self.rect.pos = instance.pos
         self.rect.size = instance.size
-        
+
     def open_numpad(self, instance):
         popup = NumpadPopup(target_widget=self.amount_input)
         popup.open()
@@ -619,12 +936,12 @@ KV_CODE = f"""
 #:import hex kivy.utils.get_color_from_hex
 
 # --- Color Palette ---
-#:set c_bg (0.92, 0.96, 0.99, 1)           
+#:set c_bg (0.92, 0.96, 0.99, 1)
 #:set c_white (1, 1, 1, 1)
-#:set c_primary (0.2, 0.6, 0.85, 1)        
-#:set c_primary_dark (0.1, 0.4, 0.6, 1)    
-#:set c_red (0.9, 0.35, 0.35, 1)             
-#:set c_green (0.3, 0.75, 0.45, 1)           
+#:set c_primary (0.2, 0.6, 0.85, 1)
+#:set c_primary_dark (0.1, 0.4, 0.6, 1)
+#:set c_red (0.9, 0.35, 0.35, 1)
+#:set c_green (0.3, 0.75, 0.45, 1)
 #:set c_shadow (0, 0, 0, 0.08)
 #:set app_font '{APP_FONT}'
 
@@ -713,49 +1030,116 @@ KV_CODE = f"""
         color: c_white
         center: root.center
 
-<HistoryItem>:
-    size_hint_y: None
-    height: '60dp'
-    padding: [dp(15), dp(5)]
+<StatCard>:
+    orientation: 'vertical'
+    padding: [dp(14), dp(8), dp(14), dp(8)]
+    spacing: dp(2)
     canvas.before:
         Color:
-            rgba: (0.95, 0.95, 0.95, 1) if self.index is not None and self.index % 2 == 0 else c_white
-        Rectangle:
+            rgba: root.bg_color
+        RoundedRectangle:
             pos: self.pos
             size: self.size
+            radius: [14,]
+        Color:
+            rgba: root.accent_color
+        RoundedRectangle:
+            pos: self.x, self.y + dp(8)
+            size: dp(5), max(dp(10), self.height - dp(16))
+            radius: [3,]
     Label:
-        text: root.time
-        size_hint_x: 0.5
+        text: root.title_text
+        font_size: '16sp'
+        bold: True
+        color: (0.35, 0.42, 0.50, 1)
+        size_hint_y: None
+        height: '22dp'
         halign: 'left'
-        text_size: self.size
         valign: 'middle'
-        font_size: '18sp'
-        color: (0.4, 0.4, 0.4, 1)
+        text_size: self.size
+    Label:
+        text: root.value_text
+        font_size: '28sp'
+        bold: True
+        color: root.accent_color
+        size_hint_y: None
+        height: '42dp'
+        halign: 'left'
+        valign: 'middle'
+        text_size: self.size
+    Label:
+        text: root.sub_text
+        font_size: '14sp'
+        color: (0.45, 0.50, 0.56, 1)
+        size_hint_y: None
+        height: '22dp'
+        halign: 'left'
+        valign: 'middle'
+        text_size: self.size
+
+<HistoryItem>:
+    size_hint_y: None
+    height: '52dp'
+    padding: [dp(12), dp(6)]
+    spacing: dp(8)
+    canvas.before:
+        Color:
+            rgba: (0.96, 0.98, 1.0, 1) if root.row_index % 2 == 0 else c_white
+        RoundedRectangle:
+            pos: self.pos
+            size: self.size
+            radius: [8,]
+    Label:
+        text: root.time_text
+        size_hint_x: 0.27
+        halign: 'left'
+        valign: 'middle'
+        text_size: self.size
+        font_size: '16sp'
+        color: (0.32, 0.36, 0.42, 1)
     BoxLayout:
-        size_hint_x: 0.2
-        padding: [dp(5), dp(15)]
+        size_hint_x: 0.16
+        padding: [dp(4), dp(6)]
         canvas.before:
             Color:
                 rgba: root.status_color
             RoundedRectangle:
                 pos: self.pos
                 size: self.size
-                radius: [10,]
+                radius: [8,]
         Label:
-            text: root.source_type
+            text: root.badge_text
             color: c_white
             bold: True
             font_size: '14sp'
             halign: 'center'
             valign: 'middle'
+            text_size: self.size
     Label:
-        text: root.amount + " บ."
-        size_hint_x: 0.3
-        halign: 'right'
-        text_size: self.size
+        text: root.detail_text
+        size_hint_x: 0.25
+        halign: 'left'
         valign: 'middle'
+        text_size: self.size
+        font_size: '15sp'
+        color: (0.35, 0.40, 0.46, 1)
+    Label:
+        text: root.amount_text
+        size_hint_x: 0.16
+        halign: 'right'
+        valign: 'middle'
+        text_size: self.size
         bold: True
-        font_size: '22sp'
+        font_size: '18sp'
+        color: (0.16, 0.62, 0.36, 1)
+    Label:
+        text: root.coins_text
+        size_hint_x: 0.16
+        halign: 'right'
+        valign: 'middle'
+        text_size: self.size
+        bold: True
+        font_size: '18sp'
         color: c_primary
 
 <WifiItem>:
@@ -810,7 +1194,7 @@ KV_CODE = f"""
     BoxLayout:
         orientation: 'vertical'
         padding: [dp(20), dp(20)]
-        spacing: dp(10) 
+        spacing: dp(10)
         alignment: 'center'
         Image:
             source: 'images/duck.png'
@@ -996,7 +1380,7 @@ KV_CODE = f"""
         orientation: 'vertical'
         padding: [dp(15), dp(15), dp(15), dp(15)]
         spacing: dp(15)
-        
+
         Label:
             text: "ระบุเบอร์โทรศัพท์เพื่อสะสมคะแนน"
             font_size: '32sp'
@@ -1004,7 +1388,7 @@ KV_CODE = f"""
             color: c_primary
             size_hint_y: None
             height: '40dp'
-            
+
         BoxLayout:
             size_hint_y: None
             height: '70dp'
@@ -1031,7 +1415,7 @@ KV_CODE = f"""
                 halign: 'center'
                 valign: 'middle'
                 text_size: self.size
-                
+
         AnchorLayout:
             GridLayout:
                 id: phone_keypad_grid
@@ -1040,7 +1424,7 @@ KV_CODE = f"""
                 size_hint: None, None
                 width: '400dp'
                 height: '280dp'
-                
+
         BoxLayout:
             size_hint_y: None
             height: '70dp'
@@ -1306,7 +1690,7 @@ KV_CODE = f"""
         Card:
             id: content_area
             orientation: 'vertical'
-            padding: [dp(20), dp(20)]
+            padding: [dp(20), dp(16)]
 
 <WifiScreen>:
     BaseScreen:
@@ -1373,7 +1757,7 @@ KV_CODE = f"""
         font_size: '32sp'
         size_hint_y: None
         height: '60dp'
-        readonly: True 
+        readonly: True
     GridLayout:
         cols: 10
         spacing: dp(8)
@@ -1396,11 +1780,13 @@ KV_CODE = f"""
             on_release: root.confirm(input_pass.text)
 """
 
+
 # =============================================================================
 # 4. PYTHON LOGIC
 # =============================================================================
 
-c_gpio = None 
+c_gpio = None
+
 
 class WelcomeScreen(Screen):
     def start_process(self):
@@ -1413,6 +1799,7 @@ class WelcomeScreen(Screen):
         else:
             self.manager.get_screen('error').set_error("ไม่สามารถเชื่อมต่ออินเทอร์เน็ตได้")
             self.manager.current = 'error'
+
 
 class SelectAmountScreen(Screen):
     def on_enter(self):
@@ -1433,9 +1820,10 @@ class SelectAmountScreen(Screen):
             self.manager.get_screen('error').set_error("ไม่สามารถเชื่อมต่ออินเทอร์เน็ตได้")
             self.manager.current = 'error'
 
+
 class PaymentScreen(Screen):
     amount_to_pay = NumericProperty(0)
-    
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._cancel_event = threading.Event()
@@ -1456,26 +1844,35 @@ class PaymentScreen(Screen):
 
     def _call_payment_api(self):
         try:
-            params = {"amount": self.amount_to_pay, "secretKey": Config.API_KEY, "username": Config.USERNAME,"device":"OD0445560V7002081BQ","type":"tung"}
+            params = {
+                "amount": self.amount_to_pay,
+                "secretKey": Config.API_KEY,
+                "username": Config.USERNAME,
+                "device": "OD0445560V7002081BQ",
+                "type": "tung"
+            }
             response = requests.get(Config.PAYMENT_API_BASE, params=params, timeout=10)
-            if self._cancel_event.is_set(): return
+            if self._cancel_event.is_set():
+                return
             response.raise_for_status()
             data = response.json()
             if data and data.get('qrcode'):
                 Clock.schedule_once(lambda dt: self._update_qr_and_start_timers(data.get('image2'), data.get('url_check')))
-            else: 
+            else:
                 Clock.schedule_once(lambda dt: self.fail_transaction("API Error"))
         except Exception as e:
             if not self._cancel_event.is_set():
                 Clock.schedule_once(lambda dt: self.fail_transaction(str(e)))
 
     def _update_qr_and_start_timers(self, qr_img_url, check_url):
-        if self._cancel_event.is_set(): return
+        if self._cancel_event.is_set():
+            return
         self.ids.qr_image.source = qr_img_url
         self.ids.qr_image.opacity = 1
         self.ids.status_label.text = "กรุณาสแกน PromptPay"
         self.countdown_time = APP_CONFIG["payment_timeout_seconds"]
-        if self.countdown_event: self.countdown_event.cancel()
+        if self.countdown_event:
+            self.countdown_event.cancel()
         self.countdown_event = Clock.schedule_interval(self.update_countdown, 1)
         threading.Thread(target=self._check_payment_status_loop, args=(check_url,), daemon=True).start()
 
@@ -1498,36 +1895,39 @@ class PaymentScreen(Screen):
                 elif status == "failed":
                     Clock.schedule_once(lambda dt: self.fail_transaction("การชำระเงินล้มเหลว"))
                     break
-            except: pass
+            except Exception:
+                pass
             time.sleep(3)
 
     def payment_successful(self, transaction_data):
         self._cleanup()
-        
+
         transaction_details = transaction_data.get('data', {})
         amount_str = transaction_details.get('amount', '0.00')
         coins_to_dispense = _calculate_coins_from_amount(amount_str)
-        
+
         log_data = {
             "status": "success",
             "amount": amount_str,
-            "coins": coins_to_dispense, "device_id": Config.SERAIL_ID,  
-            "message":"ชำระเงินผ่าน Payment สำเร็จ",
-            "refId" : transaction_details.get('refId',"Payment") ,
-            "transaction_id": transaction_details.get('ref1',transaction_details.get('refId', "Payment") )
+            "coins": coins_to_dispense,
+            "device_id": Config.SERAIL_ID,
+            "message": "ชำระเงินผ่าน Payment สำเร็จ",
+            "refId": transaction_details.get('refId', "Payment"),
+            "transaction_id": transaction_details.get('ref1', transaction_details.get('refId', "Payment"))
         }
         log_transaction(log_data)
-        
+
         mqtt_payload = {
-            "status": "success", 
-            "action":"payment",
+            "status": "success",
+            "action": "payment",
             "amount": amount_str,
             "coins_to_dispense": coins_to_dispense,
             "coins_dispensed": 0,
-            "message":"ชำระเงินผ่าน Payment สำเร็จ",
-            "refId" : transaction_details.get('refId', "Payment"),
-            "coins": coins_to_dispense, "device_id": Config.SERAIL_ID,
-            "version":APP_VERSION
+            "message": "ชำระเงินผ่าน Payment สำเร็จ",
+            "refId": transaction_details.get('refId', "Payment"),
+            "coins": coins_to_dispense,
+            "device_id": Config.SERAIL_ID,
+            "version": APP_VERSION
         }
         publish_mqtt_message(Config.MQTT_TOPIC_PAYMENT_SUCCESS, mqtt_payload)
 
@@ -1535,10 +1935,11 @@ class PaymentScreen(Screen):
         app.last_transaction_ref = transaction_details.get('refId', "Payment")
         app.last_transaction_amount = amount_str
 
-        if coins_to_dispense > 0:
-            c_gpio.start_dispensing(coins_to_dispense,transaction_details.get('refId'))
-        print(c_gpio.check_status())
-        
+        if coins_to_dispense > 0 and c_gpio:
+            c_gpio.start_dispensing(coins_to_dispense, transaction_details.get('refId'))
+        if c_gpio:
+            print(c_gpio.check_status())
+
         self.manager.current = 'point_prompt'
 
     def fail_transaction(self, msg):
@@ -1555,6 +1956,7 @@ class PaymentScreen(Screen):
         if self.countdown_event:
             self.countdown_event.cancel()
             self.countdown_event = None
+
 
 # ==========================================
 # หน้าจอถามเพื่อเก็บคะแนน (Point Collection)
@@ -1600,7 +2002,7 @@ class PointCollectionPromptScreen(Screen):
 class PhoneInputScreen(Screen):
     phone_number = StringProperty("")
     display_text = StringProperty("_ _ _ _ _ _ _ _ _ _")
-    
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.timeout_event = None
@@ -1619,7 +2021,6 @@ class PhoneInputScreen(Screen):
 
     def update_display(self):
         p = self.phone_number
-        # เอาขีดล่างเติมถ้าไม่ถึง 10 ตัว
         p_padded = p + "_" * (10 - len(p))
         self.display_text = p_padded
 
@@ -1640,21 +2041,21 @@ class PhoneInputScreen(Screen):
             btn = SoftButton(text=str(i), bg_color=[0.2, 0.6, 0.85, 1], font_size='36sp', radius=[15])
             btn.bind(on_release=lambda x, num=str(i): self.add_digit(num))
             grid.add_widget(btn)
-            
+
         btn_c = SoftButton(text='C', bg_color=[0.9, 0.35, 0.35, 1], font_size='36sp', radius=[15])
         btn_c.bind(on_release=lambda x: self.clear_input())
         grid.add_widget(btn_c)
-        
+
         btn_0 = SoftButton(text='0', bg_color=[0.2, 0.6, 0.85, 1], font_size='36sp', radius=[15])
         btn_0.bind(on_release=lambda x: self.add_digit('0'))
         grid.add_widget(btn_0)
-        
+
         btn_del = SoftButton(text='<-', bg_color=[0.9, 0.6, 0.2, 1], font_size='36sp', radius=[15])
         btn_del.bind(on_release=lambda x: self.del_digit())
         grid.add_widget(btn_del)
 
     def add_digit(self, digit):
-        self.countdown_time = 30 
+        self.countdown_time = 30
         if len(self.phone_number) < 10:
             self.phone_number += digit
 
@@ -1673,12 +2074,11 @@ class PhoneInputScreen(Screen):
             amount_str = app.last_transaction_amount
             try:
                 points_exp = int(float(amount_str))
-            except:
+            except Exception:
                 points_exp = 0
 
             phone_to_send = self.phone_number
 
-            # ส่ง MQTT เก็บ Log ตามเดิม
             payload_mqtt = {
                 "phone": phone_to_send,
                 "amount": amount_str,
@@ -1687,10 +2087,8 @@ class PhoneInputScreen(Screen):
             }
             publish_mqtt_message(Config.MQTT_TOPIC_LOGS + "/points", payload_mqtt)
 
-            # เคลียร์เบอร์ออกจากหน้าจอ
             self.phone_number = ""
 
-            # ฟังก์ชันยิง API ระบบคะแนนหลังบ้าน (Threading เพื่อไม่ให้หน้าตู้ค้าง)
             def _send_api():
                 url = "http://45.144.166.198:8000/api/admin/users/topup_by_phone"
                 headers = {
@@ -1698,20 +2096,20 @@ class PhoneInputScreen(Screen):
                     "x-api-key": "WASHLOVER_IOT_SECRET_2026"
                 }
                 payload_api = {
-                    "phone": phone_to_send, 
-                    "balance": 0, 
-                    "points": points_exp, 
-                    "exp": points_exp, 
-                    "transaction_type": "ตู้แลกเหรียญ", 
+                    "phone": phone_to_send,
+                    "balance": 0,
+                    "points": points_exp,
+                    "exp": points_exp,
+                    "transaction_type": "ตู้แลกเหรียญ",
                     "details": "เก็บคะแนนผ่านตู้แลกเหรียญ"
                 }
                 try:
                     response = requests.post(url, json=payload_api, headers=headers, timeout=5)
                     if response.status_code == 200:
-                        print("✅ ทำรายการสำเร็จ")
+                        print("ทำรายการสะสมคะแนนสำเร็จ")
                         Clock.schedule_once(lambda dt: setattr(self.manager, 'current', 'success'))
                     else:
-                        print("❌ ไม่พบเบอร์โทรศัพท์กรุณาสมัครสมาชิกผ่านแอป")
+                        print("ไม่พบเบอร์โทรศัพท์กรุณาสมัครสมาชิกผ่านแอป")
                         Clock.schedule_once(lambda dt: self.show_phone_error())
                 except Exception as e:
                     print(f"API Error: {e}")
@@ -1722,16 +2120,31 @@ class PhoneInputScreen(Screen):
     def show_phone_error(self):
         theme_color = [0.9, 0.35, 0.35, 1]
         layout = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(20))
-        lbl = Label(text="ไม่พบเบอร์โทรศัพท์\\nกรุณาสมัครสมาชิกผ่านแอป", font_size='24sp', bold=True, color=theme_color, halign='center', valign='middle')
+        lbl = Label(
+            text="ไม่พบเบอร์โทรศัพท์\nกรุณาสมัครสมาชิกผ่านแอป",
+            font_size='24sp',
+            bold=True,
+            color=theme_color,
+            halign='center',
+            valign='middle'
+        )
         lbl.bind(size=lbl.setter('text_size'))
         layout.add_widget(lbl)
-        
+
         btn_close = SoftButton(text='ตกลง', bg_color=theme_color, size_hint_y=None, height=dp(60), radius=[15])
         layout.add_widget(btn_close)
-        
-        popup = Popup(title="แจ้งเตือน", title_font=APP_FONT, title_size='24sp', title_align='center',
-                      content=layout, size_hint=(0.5, 0.4), separator_color=theme_color, auto_dismiss=False)
-        
+
+        popup = Popup(
+            title="แจ้งเตือน",
+            title_font=APP_FONT,
+            title_size='24sp',
+            title_align='center',
+            content=layout,
+            size_hint=(0.5, 0.4),
+            separator_color=theme_color,
+            auto_dismiss=False
+        )
+
         def on_close(instance):
             popup.dismiss()
             self.manager.current = 'success'
@@ -1752,13 +2165,15 @@ class SuccessScreen(Screen):
         anim.start(icon)
         Clock.schedule_once(lambda dt: setattr(self.manager, 'current', 'welcome'), 5)
 
+
 class ErrorScreen(Screen):
     def set_error(self, msg):
         self.ids.error_msg.text = msg
 
+
 class AdminLoginScreen(Screen):
     pin_text = StringProperty("")
-    
+
     def on_enter(self):
         self.pin_text = ""
         grid = self.ids.keypad_grid
@@ -1778,41 +2193,62 @@ class AdminLoginScreen(Screen):
         grid.add_widget(btn_go)
 
     def add_pin(self, num):
-        if len(self.pin_text) < 6: self.pin_text += num
-    def clear_pin(self): self.pin_text = ""
+        if len(self.pin_text) < 6:
+            self.pin_text += num
+
+    def clear_pin(self):
+        self.pin_text = ""
+
     def submit_pin(self):
         if self.pin_text == APP_CONFIG["admin_password"]:
             self.manager.current = 'admin_dashboard'
         else:
             self.pin_text = ""
 
+
 class AdminDashboardScreen(Screen):
     current_tab = StringProperty('stock')
     stock_input = StringProperty("0")
-    
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._stock_bind_uid = None
+
     def on_current_tab(self, instance, value):
         self.load_tab_content(value)
-        
+
     def on_enter(self):
         self.load_tab_content(self.current_tab)
+
+    def _unbind_stock_observer(self):
+        app = App.get_running_app()
+        if app and self._stock_bind_uid is not None:
+            try:
+                app.unbind_uid('coin_stock', self._stock_bind_uid)
+            except Exception:
+                pass
+            self._stock_bind_uid = None
 
     def load_tab_content(self, tab_name):
         if not self.ids or 'content_area' not in self.ids:
             return
-            
+
+        self._unbind_stock_observer()
         container = self.ids.content_area
         container.clear_widgets()
-        
+        app = App.get_running_app()
+
         if tab_name == 'stock':
             self.stock_input = "0"
             main_layout = BoxLayout(orientation='horizontal', spacing=dp(20))
-            
+
             left_col = BoxLayout(orientation='vertical', spacing=dp(20), size_hint_x=0.55, padding=[0, dp(10), 0, 0])
-            
+
             top_box = BoxLayout(orientation='vertical', size_hint_y=None, height=dp(80))
             top_box.add_widget(Label(text="จำนวนเหรียญในเครื่องปัจจุบัน:", font_size='22sp', halign='center', color=[0.4, 0.4, 0.4, 1]))
-            stock_val = Label(text=str(App.get_running_app().coin_stock), font_size='60sp', bold=True, color=[0.2, 0.6, 0.85, 1])
-            App.get_running_app().bind(coin_stock=lambda i, v: setattr(stock_val, 'text', str(v)))
+            stock_val = Label(text=str(app.coin_stock if app else 0), font_size='60sp', bold=True, color=[0.2, 0.6, 0.85, 1])
+            if app:
+                self._stock_bind_uid = app.fbind('coin_stock', lambda i, v: setattr(stock_val, 'text', str(v)))
             top_box.add_widget(stock_val)
             left_col.add_widget(top_box)
 
@@ -1822,15 +2258,15 @@ class AdminDashboardScreen(Screen):
             self.bind(stock_input=input_label.setter('text'))
             input_box.add_widget(input_label)
             left_col.add_widget(input_box)
-            
+
             action_box = BoxLayout(size_hint_y=None, height=dp(65), spacing=dp(10))
-            
+
             btn_add = SoftButton(text="เพิ่ม (+)", bg_color=[0.3, 0.75, 0.45, 1], font_size='20sp', radius=[15])
             btn_add.bind(on_release=lambda x: self.execute_stock_action('add'))
-            
+
             btn_set = SoftButton(text="ตั้งค่า (=)", bg_color=[0.2, 0.6, 0.85, 1], font_size='20sp', radius=[15])
             btn_set.bind(on_release=lambda x: self.execute_stock_action('set'))
-            
+
             btn_clr_stock = SoftButton(text="เคลียร์ (0)", bg_color=[0.9, 0.35, 0.35, 1], font_size='20sp', radius=[15])
             btn_clr_stock.bind(on_release=lambda x: self.execute_stock_action('clear'))
 
@@ -1838,30 +2274,30 @@ class AdminDashboardScreen(Screen):
             action_box.add_widget(btn_set)
             action_box.add_widget(btn_clr_stock)
             left_col.add_widget(action_box)
-            
-            left_col.add_widget(Widget()) 
+
+            left_col.add_widget(Widget())
             main_layout.add_widget(left_col)
 
             right_col = AnchorLayout(anchor_x='center', anchor_y='center', size_hint_x=0.45, padding=[dp(10), dp(10), dp(10), dp(10)])
-            
+
             pad_grid = GridLayout(cols=3, spacing=dp(10), size_hint=(1, 0.85))
             for i in range(1, 10):
                 btn = SoftButton(text=str(i), bg_color=[0.3, 0.4, 0.5, 1], font_size='36sp', radius=[15])
                 btn.bind(on_release=lambda x, n=str(i): self.add_stock_digit(n))
                 pad_grid.add_widget(btn)
-            
+
             btn_c = SoftButton(text='C', bg_color=[0.9, 0.35, 0.35, 1], font_size='36sp', radius=[15])
             btn_c.bind(on_release=lambda x: self.clear_stock_input())
             pad_grid.add_widget(btn_c)
-            
+
             btn_0 = SoftButton(text='0', bg_color=[0.3, 0.4, 0.5, 1], font_size='36sp', radius=[15])
             btn_0.bind(on_release=lambda x: self.add_stock_digit('0'))
             pad_grid.add_widget(btn_0)
-            
+
             btn_del = SoftButton(text='-', bg_color=[0.9, 0.6, 0.2, 1], font_size='36sp', radius=[15])
             btn_del.bind(on_release=lambda x: self.del_stock_digit())
             pad_grid.add_widget(btn_del)
-            
+
             right_col.add_widget(pad_grid)
             main_layout.add_widget(right_col)
 
@@ -1874,61 +2310,377 @@ class AdminDashboardScreen(Screen):
 
             btn_save = SoftButton(text='บันทึกยอดเงิน', bg_color=[0.2, 0.6, 0.85, 1], size_hint_y=None, height=dp(60), font_size='20sp')
             btn_save.bind(on_release=lambda x: self.save_settings())
-            
+
             save_box = BoxLayout(size_hint_y=None, height=dp(100), padding=[dp(20), dp(10), dp(20), dp(10)])
             save_box.add_widget(btn_save)
-            
+
             layout.add_widget(save_box)
             container.add_widget(layout)
 
-
         elif tab_name == 'history':
-            rv = RecycleView(viewclass='HistoryItem')
-            logs = []
-            if os.path.exists(Config.TRANSACTION_LOG_FILE):
-                try:
-                    with open(Config.TRANSACTION_LOG_FILE, 'r') as f: logs = json.load(f)
-                except: pass
-            rv.data = logs[::-1]
-            
-            from kivy.uix.recycleboxlayout import RecycleBoxLayout
-            rb = RecycleBoxLayout(default_size=(None, dp(70)), default_size_hint=(1, None), size_hint_y=None, orientation='vertical', spacing=dp(5))
-            rb.bind(minimum_height=rb.setter('height'))
-            rv.add_widget(rb)
-            container.add_widget(rv)
+            self._build_history_tab(container)
 
         elif tab_name == 'update':
             layout = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(15))
-            
+
             self.lbl_current_version = Label(text=f"เวอร์ชันปัจจุบัน: {APP_VERSION}", font_size='24sp', color=[0.4, 0.4, 0.4, 1], size_hint_y=None, height=dp(40))
             self.lbl_latest_version = Label(text="เวอร์ชันล่าสุด: กำลังตรวจสอบ...", font_size='24sp', color=[0.2, 0.6, 0.85, 1], bold=True, size_hint_y=None, height=dp(40))
             self.lbl_update_status = Label(text="", font_size='20sp', color=[0.9, 0.6, 0.2, 1], size_hint_y=None, height=dp(40))
-            
+
             layout.add_widget(self.lbl_current_version)
             layout.add_widget(self.lbl_latest_version)
             layout.add_widget(self.lbl_update_status)
-            
+
             btn_layout = BoxLayout(size_hint_y=None, height=dp(70), spacing=dp(20))
-            
+
             self.btn_check = SoftButton(text="ตรวจสอบอัพเดท", bg_color=[0.2, 0.6, 0.85, 1])
             self.btn_check.bind(on_release=lambda x: self.check_update())
-            
+
             self.btn_do_update = SoftButton(text="ดาวน์โหลดอัพเดท", bg_color=[0.3, 0.75, 0.45, 1], disabled=True, opacity=0.5)
             self.btn_do_update.bind(on_release=lambda x: self.start_update())
-            
+
             self.btn_restart = SoftButton(text="รีสตาร์ทระบบ", bg_color=[0.9, 0.35, 0.35, 1], disabled=True, opacity=0.5)
             self.btn_restart.bind(on_release=lambda x: self.reboot_system())
-            
+
             btn_layout.add_widget(self.btn_check)
             btn_layout.add_widget(self.btn_do_update)
             btn_layout.add_widget(self.btn_restart)
-            
+
             layout.add_widget(btn_layout)
-            layout.add_widget(Widget()) 
+            layout.add_widget(Widget())
             container.add_widget(layout)
-            
+
             self.check_update()
-    
+
+    # =========================================================================
+    # หน้าประวัติ & ภาพรวมยอดแลกเหรียญ + ปุ่มรีเซ็ตเหรียญ
+    # =========================================================================
+    def _build_history_tab(self, container):
+        app = App.get_running_app()
+        current_stock = int(app.coin_stock) if app else 0
+        ratio = max(1, int(APP_CONFIG.get("coin_per_baht_ratio", 10)))
+
+        raw_logs = read_transaction_logs()
+        summary = summarize_transactions(raw_logs)
+
+        root_box = BoxLayout(orientation='vertical', spacing=dp(10))
+
+        # 1. แถวหัวข้อ + ปุ่มรีเฟรช & ปุ่มรีเซ็ตเหรียญ
+        top_bar = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(46), spacing=dp(10))
+        lbl_title = Label(
+            text=f"ภาพรวมการแลกเหรียญ ({summary['total_records']} รายการ)",
+            font_size='22sp',
+            bold=True,
+            color=[0.1, 0.4, 0.6, 1],
+            halign='left',
+            valign='middle',
+        )
+        lbl_title.bind(size=lbl_title.setter('text_size'))
+        top_bar.add_widget(lbl_title)
+
+        btn_refresh = SoftButton(
+            text="รีเฟรช",
+            bg_color=[0.2, 0.6, 0.85, 1],
+            size_hint_x=None,
+            width=dp(115),
+            font_size='18sp',
+            radius=[12],
+        )
+        btn_refresh.bind(on_release=lambda x: self.load_tab_content('history'))
+
+        btn_reset = SoftButton(
+            text="รีเซ็ตเหรียญ",
+            bg_color=[0.9, 0.35, 0.35, 1],
+            size_hint_x=None,
+            width=dp(165),
+            font_size='18sp',
+            radius=[12],
+        )
+        btn_reset.bind(on_release=lambda x: self.open_reset_coins_popup())
+
+        top_bar.add_widget(btn_refresh)
+        top_bar.add_widget(btn_reset)
+        root_box.add_widget(top_bar)
+
+        # 2. การ์ดสรุปภาพรวม 3 ช่อง (ยอดเงินรวม / จ่ายไปกี่เหรียญ / เหรียญคงเหลือในตู้)
+        cards_row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(104), spacing=dp(12))
+
+        total_baht = summary['total_baht']
+        cash_baht = summary['cash_baht']
+        qr_baht = summary['qr_baht']
+        baht_str = f"{int(total_baht):,} บาท" if total_baht == int(total_baht) else f"{total_baht:,.2f} บาท"
+        cash_str = f"{int(cash_baht):,}" if cash_baht == int(cash_baht) else f"{cash_baht:,.2f}"
+        qr_str = f"{int(qr_baht):,}" if qr_baht == int(qr_baht) else f"{qr_baht:,.2f}"
+
+        card_money = StatCard(
+            title_text="แลกเหรียญไปทั้งหมด (ยอดเงิน)",
+            value_text=baht_str,
+            sub_text=f"เงินสด {cash_str} บ.  |  สแกน QR {qr_str} บ.",
+            bg_color=[0.91, 0.98, 0.93, 1],
+            accent_color=[0.16, 0.62, 0.36, 1],
+        )
+
+        if summary['admin_coins'] > 0:
+            coins_sub = f"ลูกค้า {summary['customer_coins']:,}  |  แอดมิน {summary['admin_coins']:,} เหรียญ"
+        elif summary['shortage_coins'] > 0:
+            coins_sub = f"สำเร็จ {summary['success_count']} รายการ  |  ค้างจ่าย {summary['shortage_coins']} เหรียญ"
+        else:
+            coins_sub = f"ทำรายการสำเร็จ {summary['success_count']} รายการ"
+
+        card_coins = StatCard(
+            title_text="จ่ายเหรียญไปทั้งหมด",
+            value_text=f"{summary['total_coins']:,} เหรียญ",
+            sub_text=coins_sub,
+            bg_color=[0.91, 0.95, 0.99, 1],
+            accent_color=[0.15, 0.52, 0.82, 1],
+        )
+
+        stock_accent = [0.88, 0.50, 0.12, 1] if current_stock > 0 else [0.88, 0.30, 0.30, 1]
+        stock_bg = [0.99, 0.95, 0.89, 1] if current_stock > 0 else [0.99, 0.91, 0.91, 1]
+        card_stock = StatCard(
+            title_text="เหรียญคงเหลือในตู้ปัจจุบัน",
+            value_text=f"{current_stock:,} เหรียญ",
+            sub_text=f"มูลค่าคงเหลือ {current_stock * ratio:,} บาท",
+            bg_color=stock_bg,
+            accent_color=stock_accent,
+        )
+
+        if app:
+            def _on_live_stock_change(inst, val):
+                st = int(val)
+                card_stock.value_text = f"{st:,} เหรียญ"
+                card_stock.sub_text = f"มูลค่าคงเหลือ {st * ratio:,} บาท"
+                card_stock.accent_color = [0.88, 0.50, 0.12, 1] if st > 0 else [0.88, 0.30, 0.30, 1]
+                card_stock.bg_color = [0.99, 0.95, 0.89, 1] if st > 0 else [0.99, 0.91, 0.91, 1]
+
+            self._stock_bind_uid = app.fbind('coin_stock', _on_live_stock_change)
+
+        cards_row.add_widget(card_money)
+        cards_row.add_widget(card_coins)
+        cards_row.add_widget(card_stock)
+        root_box.add_widget(cards_row)
+
+        # 3. หัวตารางรายการล่าสุด
+        header_row = BoxLayout(
+            orientation='horizontal',
+            size_hint_y=None,
+            height=dp(32),
+            padding=[dp(12), 0],
+            spacing=dp(8),
+        )
+        with header_row.canvas.before:
+            Color(0.92, 0.95, 0.98, 1)
+            hdr_rect = RoundedRectangle(pos=header_row.pos, size=header_row.size, radius=[8])
+        header_row.bind(
+            pos=lambda inst, val: setattr(hdr_rect, 'pos', val),
+            size=lambda inst, val: setattr(hdr_rect, 'size', val),
+        )
+
+        columns = [
+            ("วัน-เวลา", 0.27, 'left'),
+            ("ช่องทาง", 0.16, 'center'),
+            ("สถานะ / รายละเอียด", 0.25, 'left'),
+            ("ยอดเงิน", 0.16, 'right'),
+            ("เหรียญที่จ่าย", 0.16, 'right'),
+        ]
+        for col_title, hint_x, align in columns:
+            lbl = Label(
+                text=col_title,
+                size_hint_x=hint_x,
+                font_size='15sp',
+                bold=True,
+                color=[0.30, 0.38, 0.48, 1],
+                halign=align,
+                valign='middle',
+            )
+            lbl.bind(size=lbl.setter('text_size'))
+            header_row.add_widget(lbl)
+
+        root_box.add_widget(header_row)
+
+        # 4. รายการประวัติแบบเลื่อนดูได้ (แนบ layout_manager ก่อนกำหนด rv.data เสมอ)
+        if summary['rows']:
+            rv = RecycleView(viewclass='HistoryItem', size_hint=(1, 1), do_scroll_x=False)
+            rb = RecycleBoxLayout(
+                default_size=(None, dp(52)),
+                default_size_hint=(1, None),
+                size_hint_y=None,
+                orientation='vertical',
+                spacing=dp(4),
+            )
+            rb.bind(minimum_height=rb.setter('height'))
+            rv.add_widget(rb)
+            rv.data = summary['rows']
+            root_box.add_widget(rv)
+        else:
+            empty_box = AnchorLayout(anchor_x='center', anchor_y='center', size_hint=(1, 1))
+            empty_lbl = Label(
+                text="ยังไม่มีประวัติการแลกเหรียญในรอบนี้",
+                font_size='22sp',
+                bold=True,
+                color=[0.55, 0.60, 0.66, 1],
+            )
+            empty_box.add_widget(empty_lbl)
+            root_box.add_widget(empty_box)
+
+        container.add_widget(root_box)
+
+    def open_reset_coins_popup(self):
+        app = App.get_running_app()
+        current_stock = int(app.coin_stock) if app else 0
+
+        content = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(14))
+
+        desc = Label(
+            text=(
+                f"เลือกรูปแบบการรีเซ็ตข้อมูลเหรียญ\n"
+                f"(เหรียญคงเหลือในตู้ปัจจุบัน: {current_stock:,} เหรียญ)"
+            ),
+            font_size='21sp',
+            bold=True,
+            color=[1, 1, 1, 1],
+            halign='center',
+            valign='middle',
+            size_hint_y=None,
+            height=dp(70),
+        )
+        desc.bind(size=desc.setter('text_size'))
+        content.add_widget(desc)
+
+        btn_reset_history = SoftButton(
+            text=f"รีเซ็ตยอดแลกสะสม (คงเหรียญในตู้ {current_stock:,} เหรียญ)",
+            bg_color=[0.92, 0.55, 0.15, 1],
+            size_hint_y=None,
+            height=dp(64),
+            font_size='20sp',
+            radius=[15],
+        )
+
+        btn_reset_all = SoftButton(
+            text="รีเซ็ตยอดสะสม + เคลียร์เหรียญในตู้เป็น 0",
+            bg_color=[0.90, 0.32, 0.32, 1],
+            size_hint_y=None,
+            height=dp(64),
+            font_size='20sp',
+            radius=[15],
+        )
+
+        btn_cancel = SoftButton(
+            text="ยกเลิก",
+            bg_color=[0.50, 0.54, 0.58, 1],
+            size_hint_y=None,
+            height=dp(56),
+            font_size='20sp',
+            radius=[15],
+        )
+
+        popup = Popup(
+            title="ยืนยันการรีเซ็ตเหรียญ",
+            title_font=APP_FONT,
+            title_size='24sp',
+            title_align='center',
+            content=content,
+            size_hint=(0.68, 0.62),
+            separator_color=[0.9, 0.35, 0.35, 1],
+            auto_dismiss=False,
+        )
+
+        def _do_history_only(inst):
+            popup.dismiss()
+            self.execute_history_and_coin_reset(clear_stock=False)
+
+        def _do_reset_all(inst):
+            popup.dismiss()
+            self.execute_history_and_coin_reset(clear_stock=True)
+
+        btn_reset_history.bind(on_release=_do_history_only)
+        btn_reset_all.bind(on_release=_do_reset_all)
+        btn_cancel.bind(on_release=popup.dismiss)
+
+        content.add_widget(btn_reset_history)
+        content.add_widget(btn_reset_all)
+        content.add_widget(btn_cancel)
+        popup.open()
+
+    def execute_history_and_coin_reset(self, clear_stock=False):
+        app = App.get_running_app()
+        if app:
+            app.is_updating_stock = True
+
+        try:
+            # 1. ล้างประวัติการทำรายการใน transactions.json
+            clear_transaction_logs()
+
+            # 2. รีเซ็ตตัวนับเหรียญสะสม และเคลียร์สต็อกเหรียญเป็น 0 หากเลือก clear_stock
+            global c_gpio
+            if clear_stock:
+                if app:
+                    app.coin_stock = 0
+                save_coin_state(raise_error=True, reset_counters=True)
+                if c_gpio:
+                    if hasattr(c_gpio, 'set_coin_stock'):
+                        c_gpio.set_coin_stock(0)
+                    else:
+                        if hasattr(c_gpio, 'COIN_CONFIG'):
+                            c_gpio.COIN_CONFIG['coin_stock'] = 0
+                        if hasattr(c_gpio, 'RUN_STATUS'):
+                            c_gpio.RUN_STATUS['coin_stock'] = 0
+                    if hasattr(c_gpio, '_reset_counters'):
+                        c_gpio._reset_counters()
+                    elif hasattr(c_gpio, 'save_coin_config'):
+                        c_gpio.save_coin_config()
+
+                publish_mqtt_message(
+                    Config.MQTT_TOPIC_COMMAND,
+                    {
+                        "by": "Admin",
+                        "type": "coin_stock",
+                        "command": "coin_stock",
+                        "action": "clear",
+                        "val": 0,
+                        "value": 0,
+                        "message": "ตั้งค่าเหรียญหน้าตู้",
+                    },
+                )
+            else:
+                save_coin_state(raise_error=True, reset_counters=True)
+                if c_gpio:
+                    if hasattr(c_gpio, '_reset_counters'):
+                        c_gpio._reset_counters()
+                    elif hasattr(c_gpio, 'COIN_CONFIG'):
+                        c_gpio.COIN_CONFIG['error'] = 0
+                        c_gpio.COIN_CONFIG['current_credit'] = 0.0
+                        c_gpio.COIN_CONFIG['bill_pulse_count'] = 0
+                        c_gpio.COIN_CONFIG['coins_dispensed_count'] = 0
+                        if hasattr(c_gpio, 'save_coin_config'):
+                            c_gpio.save_coin_config()
+
+                current_st = int(app.coin_stock) if app else 0
+                publish_mqtt_message(
+                    Config.MQTT_TOPIC_RESPONSE,
+                    {
+                        "status": "success",
+                        "type": "reset",
+                        "coin_stock": current_st,
+                        "message": "รีเซ็ตข้อมูลยอดสะสมหน้าตู้",
+                    },
+                )
+
+            if self.current_tab == 'history':
+                self.load_tab_content('history')
+
+            if clear_stock:
+                self.show_alert("สำเร็จ", "รีเซ็ตยอดประวัติและเคลียร์เหรียญในตู้เป็น 0 แล้ว!")
+            else:
+                st_now = int(app.coin_stock) if app else 0
+                self.show_alert("สำเร็จ", f"รีเซ็ตยอดแลกสะสมแล้ว (คงเหลือ {st_now:,} เหรียญ)")
+
+        except Exception as e:
+            self.show_alert("ข้อผิดพลาด", f"ไม่สามารถรีเซ็ตข้อมูลได้:\n{e}", is_error=True)
+        finally:
+            if app:
+                Clock.schedule_once(lambda dt: setattr(app, 'is_updating_stock', False), 1.5)
+
     def check_update(self):
         self.lbl_latest_version.text = "เวอร์ชันล่าสุด: กำลังตรวจสอบ..."
         self.lbl_update_status.text = ""
@@ -1942,8 +2694,8 @@ class AdminDashboardScreen(Screen):
             self.latest_api_data = data
             latest_ver = data.get("version", "Unknown")
             Clock.schedule_once(lambda dt: self._update_version_ui(latest_ver))
-        except Exception as e:
-            Clock.schedule_once(lambda dt: setattr(self.lbl_latest_version, 'text', f"ข้อผิดพลาด: ไม่สามารถเชื่อมต่อ API ได้"))
+        except Exception:
+            Clock.schedule_once(lambda dt: setattr(self.lbl_latest_version, 'text', "ข้อผิดพลาด: ไม่สามารถเชื่อมต่อ API ได้"))
 
     def _update_version_ui(self, latest_ver):
         self.lbl_latest_version.text = f"เวอร์ชันล่าสุด: {latest_ver}"
@@ -1972,39 +2724,39 @@ class AdminDashboardScreen(Screen):
         files_to_download = api_data.get("data", [])
         total = len(files_to_download)
         success_count = 0
-        
+
         for i, item in enumerate(files_to_download):
             try:
                 file_url = item.get("url")
                 file_path = item.get("path")
                 file_name = item.get("file")
-                
+
                 if not file_url or not file_path or not file_name:
                     continue
-                    
+
                 if not os.path.exists(file_path):
                     os.makedirs(file_path, exist_ok=True)
-                    
+
                 full_path = os.path.join(file_path, file_name)
-                
-                Clock.schedule_once(lambda dt, f=file_name, c=i+1, t=total: setattr(self.lbl_update_status, 'text', f"ดาวน์โหลด ({c}/{t}): {f}"))
-                
+
+                Clock.schedule_once(lambda dt, f=file_name, c=i + 1, t=total: setattr(self.lbl_update_status, 'text', f"ดาวน์โหลด ({c}/{t}): {f}"))
+
                 res = requests.get(file_url, timeout=15)
                 res.raise_for_status()
-                
+
                 with open(full_path, 'wb') as f:
                     f.write(res.content)
-                    
+
                 success_count += 1
             except Exception as e:
                 print(f"[Update] Error downloading {item.get('file')}: {e}")
-                
+
         Clock.schedule_once(lambda dt: self._update_finished(success_count, total))
 
     def _update_finished(self, success_count, total):
         self.btn_check.disabled = False
         self.btn_check.opacity = 1
-        
+
         if success_count == total and total > 0:
             self.lbl_update_status.text = f"อัพเดทสำเร็จ ({success_count}/{total} ไฟล์)! กรุณากดปุ่มรีสตาร์ท"
             self.lbl_update_status.color = [0.3, 0.75, 0.45, 1]
@@ -2017,16 +2769,19 @@ class AdminDashboardScreen(Screen):
             self.btn_do_update.opacity = 1
 
     def reboot_system(self):
-        self.lbl_update_status.text = "กำลังรีสตาร์ทระบบ..."
+        if hasattr(self, 'lbl_update_status'):
+            self.lbl_update_status.text = "กำลังรีสตาร์ทระบบ..."
         os.system("sudo reboot")
-        
+
     def add_stock_digit(self, digit):
-        if self.stock_input == "0": self.stock_input = digit
-        else: self.stock_input += digit
-    
+        if self.stock_input == "0":
+            self.stock_input = digit
+        else:
+            self.stock_input += digit
+
     def clear_stock_input(self):
         self.stock_input = "0"
-        
+
     def del_stock_digit(self):
         if len(self.stock_input) > 1:
             self.stock_input = self.stock_input[:-1]
@@ -2035,24 +2790,24 @@ class AdminDashboardScreen(Screen):
 
     def execute_stock_action(self, action):
         app = App.get_running_app()
-        
+
         # ล็อคการ Sync ไฟล์ชั่วคราว
         app.is_updating_stock = True
-        
+
         try:
             val = int(self.stock_input)
-        except: val = 0
-        
+        except Exception:
+            val = 0
+
         if action == 'add':
-            app.coin_stock += val
+            app.coin_stock = max(0, int(app.coin_stock) + val)
         elif action == 'set':
-            app.coin_stock = val
+            app.coin_stock = max(0, val)
         elif action == 'clear':
             app.coin_stock = 0
-            
+
         self.stock_input = "0"
 
-        # พยายามเซฟลงไฟล์ ถ้าเซฟไม่เข้า (ติด Permission) ให้เด้งแจ้งเตือนสีแดง!
         try:
             save_coin_state(raise_error=True)
         except Exception as e:
@@ -2061,41 +2816,52 @@ class AdminDashboardScreen(Screen):
             Clock.schedule_once(lambda dt: setattr(app, 'is_updating_stock', False), 1.5)
             return
 
-        # ถ้าเซฟไฟล์ผ่าน ค่อยยัดค่าเข้า Memory ของ Hardware 
+        # ซิงค์ค่าเข้า Memory ของ Hardware ทันที
         global c_gpio
         if c_gpio:
-            if hasattr(c_gpio, 'COIN_CONFIG'):
-                c_gpio.COIN_CONFIG['coin_stock'] = app.coin_stock
-            if hasattr(c_gpio, 'RUN_STATUS'):
-                c_gpio.RUN_STATUS['coin_stock'] = app.coin_stock
-            if hasattr(c_gpio, 'save_coin_config'):
-                c_gpio.save_coin_config()
+            if hasattr(c_gpio, 'set_coin_stock'):
+                c_gpio.set_coin_stock(app.coin_stock)
+            else:
+                if hasattr(c_gpio, 'COIN_CONFIG'):
+                    c_gpio.COIN_CONFIG['coin_stock'] = app.coin_stock
+                if hasattr(c_gpio, 'RUN_STATUS'):
+                    c_gpio.RUN_STATUS['coin_stock'] = app.coin_stock
+                if hasattr(c_gpio, 'save_coin_config'):
+                    c_gpio.save_coin_config()
 
-        # ปลดล็อค Sync
         Clock.schedule_once(lambda dt: setattr(app, 'is_updating_stock', False), 1.5)
 
         mqtt_payload = {
-            "by": "Admin", 
-            "type":"coin_stock", 
-            "command":"coin_stock", 
-            "action":action, 
-            "val":val,
+            "by": "Admin",
+            "type": "coin_stock",
+            "command": "coin_stock",
+            "action": action,
+            "val": val,
             "value": app.coin_stock,
-            "message":"ตั้งค่าเหรียญหน้าตู้"
+            "message": "ตั้งค่าเหรียญหน้าตู้"
         }
         publish_mqtt_message(Config.MQTT_TOPIC_COMMAND, mqtt_payload)
-        
+
         if hasattr(self, 'show_alert'):
             self.show_alert("สำเร็จ", f"อัปเดตสต็อกเหรียญเป็น {app.coin_stock} แล้ว!")
 
     def show_alert(self, title, message, is_error=False):
         theme_color = [0.9, 0.35, 0.35, 1] if is_error else [0.3, 0.75, 0.45, 1]
         layout = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(20))
-        layout.add_widget(Label(text=message, font_size='24sp', bold=True, color=theme_color))
+        lbl = Label(text=message, font_size='22sp', bold=True, color=theme_color, halign='center', valign='middle')
+        lbl.bind(size=lbl.setter('text_size'))
+        layout.add_widget(lbl)
         btn_close = SoftButton(text='ตกลง', bg_color=theme_color, size_hint_y=None, height=dp(60), radius=[15])
         layout.add_widget(btn_close)
-        popup = Popup(title=title, title_font=APP_FONT, title_size='24sp', title_align='center',
-                      content=layout, size_hint=(0.5, 0.4), separator_color=theme_color)
+        popup = Popup(
+            title=title,
+            title_font=APP_FONT,
+            title_size='24sp',
+            title_align='center',
+            content=layout,
+            size_hint=(0.55, 0.42),
+            separator_color=theme_color
+        )
         btn_close.bind(on_release=popup.dismiss)
         popup.open()
 
@@ -2105,16 +2871,16 @@ class AdminDashboardScreen(Screen):
                 updated_amounts = self.amount_editor.get_amounts_data()
                 if updated_amounts:
                     APP_CONFIG["SELECT_AMOUNT"] = updated_amounts
-            
-            # บันทึกเฉพาะ System Config ไม่เรียก save_coin_state ซ้อน
+
             save_system_config()
             self.show_alert("สำเร็จ", "บันทึกยอดเงินเรียบร้อยแล้ว!")
-        except Exception as e: 
+        except Exception as e:
             self.show_alert("ข้อผิดพลาด", f"การบันทึกล้มเหลว:\n{e}", is_error=True)
 
     def test_dispense(self, amount):
         coins = _calculate_coins_from_amount(str(amount))
-        if coins > 0: c_gpio.start_dispensing(coins,"Workplace")
+        if coins > 0 and c_gpio:
+            c_gpio.start_dispensing(coins, "Workplace")
 
     def shutdown_system(self):
         App.get_running_app().stop()
@@ -2122,24 +2888,24 @@ class AdminDashboardScreen(Screen):
 
 class PasswordPopupContent(BoxLayout):
     ssid_name = StringProperty("")
-    
+
     def __init__(self, ssid, confirm_callback, cancel_callback, **kwargs):
         super().__init__(**kwargs)
         self.ssid_name = ssid
         self.confirm_callback = confirm_callback
         self.cancel_callback = cancel_callback
         self.build_keyboard()
-        
+
     def build_keyboard(self):
         chars = "1234567890qwertyuiopasdfghjklzxcvbnm@_+-"
         grid = self.ids.keyboard_grid
         grid.clear_widgets()
-        
+
         for char in chars:
             btn = SoftButton(text=char, font_size='24sp', bg_color=[0.3, 0.4, 0.5, 1], radius=[10])
-            btn.bind(on_release=lambda x: self.add_char(x.text)) 
+            btn.bind(on_release=lambda x: self.add_char(x.text))
             grid.add_widget(btn)
-        
+
         btn_del = SoftButton(text="<-", font_size='24sp', bg_color=[0.9, 0.35, 0.35, 1], radius=[10])
         btn_del.bind(on_release=lambda x: self.del_char())
         grid.add_widget(btn_del)
@@ -2147,17 +2913,17 @@ class PasswordPopupContent(BoxLayout):
         btn_upper = SoftButton(text="Shift", font_size='20sp', bg_color=[0.2, 0.6, 0.85, 1], radius=[10])
         btn_upper.bind(on_release=lambda x: self.toggle_upper(x))
         grid.add_widget(btn_upper)
-    
+
     def add_char(self, char):
         self.ids.input_pass.text += char
-        
+
     def del_char(self):
         self.ids.input_pass.text = self.ids.input_pass.text[:-1]
 
     def toggle_upper(self, btn):
         grid = self.ids.keyboard_grid
         is_upper = False
-        
+
         for child in grid.children:
             if len(child.text) == 1 and child.text.isalpha():
                 if child.text.islower():
@@ -2166,32 +2932,33 @@ class PasswordPopupContent(BoxLayout):
                 else:
                     child.text = child.text.lower()
                     is_upper = False
-                    
+
         if is_upper:
             btn.bg_color = [0.4, 0.75, 1.0, 1]
         else:
             btn.bg_color = [0.2, 0.6, 0.85, 1]
-    
+
     def confirm(self, password):
         self.confirm_callback(self.ssid_name, password)
-    
+
     def cancel(self):
         self.cancel_callback()
+
 
 class WifiScreen(Screen):
     def on_enter(self):
         self.scan_wifi()
-        
+
     def scan_wifi(self):
         self.ids.status_label.text = "กำลังสแกน..."
         self.ids.rv_wifi.data = []
         threading.Thread(target=self._scan_thread, daemon=True).start()
-        
+
     def _scan_thread(self):
         try:
             cmd = ["sudo", "nmcli", "-t", "-f", "SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "yes"]
             result = subprocess.run(cmd, capture_output=True, text=True)
-            
+
             if result.returncode != 0:
                 Clock.schedule_once(lambda dt: self.update_status(f"Scan Fail: {result.stderr}"))
                 return
@@ -2199,20 +2966,23 @@ class WifiScreen(Screen):
             lines = result.stdout.strip().split('\n')
             wifi_list = []
             seen = set()
-            
+
             for line in lines:
-                if not line.strip(): continue
+                if not line.strip():
+                    continue
                 parts = line.rsplit(':', 1)
-                if len(parts) < 2: continue
-                
-                ssid = parts[0].replace('\\:', ':') 
+                if len(parts) < 2:
+                    continue
+
+                ssid = parts[0].replace('\\:', ':')
                 signal = parts[1]
-                
-                if not ssid: continue
+
+                if not ssid:
+                    continue
                 if ssid not in seen:
                     seen.add(ssid)
                     wifi_list.append({'ssid': ssid, 'signal': signal})
-            
+
             wifi_list.sort(key=lambda x: int(x['signal']) if x['signal'].isdigit() else 0, reverse=True)
             Clock.schedule_once(lambda dt: self.update_list(wifi_list))
         except Exception as e:
@@ -2227,10 +2997,15 @@ class WifiScreen(Screen):
 
     def prompt_password(self, ssid):
         content = PasswordPopupContent(ssid, self.connect_wifi, self.dismiss_popup)
-        self.popup = Popup(title="ใส่รหัสผ่าน Wi-Fi", content=content,
-                           size_hint=(0.8, 0.8), auto_dismiss=False)
+        self.popup = Popup(
+            title="ใส่รหัสผ่าน Wi-Fi",
+            title_font=APP_FONT,
+            content=content,
+            size_hint=(0.8, 0.8),
+            auto_dismiss=False
+        )
         self.popup.open()
-        
+
     def dismiss_popup(self):
         if hasattr(self, 'popup'):
             self.popup.dismiss()
@@ -2239,19 +3014,19 @@ class WifiScreen(Screen):
         self.dismiss_popup()
         self.ids.status_label.text = f"กำลังเชื่อมต่อ {ssid}..."
         threading.Thread(target=self._connect_thread, args=(ssid, password), daemon=True).start()
-        
+
     def _connect_thread(self, ssid, password):
         try:
             cmd = ["sudo", "nmcli", "dev", "wifi", "connect", ssid, "password", password]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            
+
             if result.returncode == 0:
                 Clock.schedule_once(lambda dt: self.update_status(f"เชื่อมต่อ {ssid} สำเร็จ!"))
                 time.sleep(2)
                 if check_internet_connection():
-                    Clock.schedule_once(lambda dt: self.update_status(f"Internet OK"))
+                    Clock.schedule_once(lambda dt: self.update_status("Internet OK"))
                 else:
-                    Clock.schedule_once(lambda dt: self.update_status(f"เชื่อมต่อแล้ว แต่ไม่มีเน็ต"))
+                    Clock.schedule_once(lambda dt: self.update_status("เชื่อมต่อแล้ว แต่ไม่มีเน็ต"))
             else:
                 err = result.stderr.strip()
                 msg = "รหัสผ่านผิด" if "Secrets were required" in err else "เชื่อมต่อไม่ได้"
@@ -2259,25 +3034,27 @@ class WifiScreen(Screen):
         except Exception as e:
             Clock.schedule_once(lambda dt: self.update_status(f"Error: {str(e)}"))
 
+
 class CoinMachineApp(App):
     SERAIL_ID = StringProperty(Config.SERAIL_ID)
     config = APP_CONFIG
-    coin_stock = NumericProperty(0) 
+    coin_stock = NumericProperty(0)
     GET_IP = StringProperty(get_ip())
     APP_VERSION = StringProperty(APP_VERSION)
-    
+
     last_transaction_ref = StringProperty("")
     last_transaction_amount = StringProperty("")
-    
-    # เพิ่มตัวแปรสถานะ เพื่อล็อคไม่ให้อ่านไฟล์ซ้อนทับกัน
+
+    # ตัวแปรสถานะเพื่อล็อคไม่ให้อ่านไฟล์ซ้อนทับขณะกำลังกดปุ่มอัปเดต
     is_updating_stock = BooleanProperty(False)
-    
+
     def build(self):
         load_config()
         global mqtt_client, c_gpio
         mqtt_client = setup_mqtt()
-        if mqtt_client: mqtt_client.loop_start()
-        
+        if mqtt_client:
+            mqtt_client.loop_start()
+
         c_gpio = coin_dispenser.CoinDispenserManager()
 
         from kivy.metrics import Metrics
@@ -2304,35 +3081,42 @@ class CoinMachineApp(App):
         sm.add_widget(AdminLoginScreen(name='admin_login'))
         sm.add_widget(AdminDashboardScreen(name='admin_dashboard'))
         sm.add_widget(WifiScreen(name='wifi_settings'))
-        
+
         Clock.schedule_interval(self.sync_stock_from_file, 1)
 
         return sm
 
     def sync_stock_from_file(self, dt):
-        # ถ้า UI กำลังอัปเดตสต็อกอยู่ ให้ข้ามลูปนี้ไปก่อน เพื่อไม่ให้ดึงค่าเก่ามาทับ
         if self.is_updating_stock:
             return
 
         if os.path.exists(Config.COIN_STATE_FILE):
-             try:
-                 with open(Config.COIN_STATE_FILE, 'r') as f:
-                     data = json.load(f)
-                     self.coin_stock = data.get('coin_stock', 0)
-                     app.coin_stock = data.get('coin_stock', 0)
-             except: pass
+            try:
+                with open(Config.COIN_STATE_FILE, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self.coin_stock = int(data.get('coin_stock', 0))
+            except Exception:
+                pass
 
     def logout(self):
         self.root.current = 'welcome'
 
     def on_stop(self):
         if mqtt_client:
-            mqtt_client.loop_stop()
-            mqtt_client.disconnect()
+            try:
+                mqtt_client.loop_stop()
+                mqtt_client.disconnect()
+            except Exception:
+                pass
         if c_gpio:
-            c_gpio.set_relay_state(False)
-            if c_gpio.display: c_gpio.display.clear()
-        
+            if hasattr(c_gpio, 'shutdown'):
+                c_gpio.shutdown()
+            else:
+                c_gpio.set_relay_state(False)
+                if c_gpio.display:
+                    c_gpio.display.clear()
+
         if APP_CONFIG.get("auto_reboot", False):
             time.sleep(3)
 
@@ -2346,11 +3130,18 @@ if __name__ == '__main__':
     except Exception as e:
         print(f"Critical Error: {e}")
     finally:
-        c_gpio.set_relay_state(False)
-        if c_gpio.display:
-            c_gpio.display.clear()
+        if c_gpio:
+            try:
+                if hasattr(c_gpio, 'shutdown'):
+                    c_gpio.shutdown()
+                else:
+                    c_gpio.set_relay_state(False)
+                    if c_gpio.display:
+                        c_gpio.display.clear()
+            except Exception:
+                pass
 
         print('Application has closed.')
-        if APP_CONFIG.get("auto_reboot", False) == True:
+        if APP_CONFIG.get("auto_reboot", False) is True:
             time.sleep(3)
             os.system("sudo reboot")
