@@ -2311,7 +2311,6 @@ class PhoneInputScreen(Screen):
                 }
                 payload_api = {
                     "phone": phone_to_send,
-                    "balance": 0,
                     "points": points_exp,
                     "exp": points_exp,
                     "transaction_type": "ตู้แลกเหรียญ",
